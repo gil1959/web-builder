@@ -104,7 +104,7 @@ function e(string $text): string
 function runArtisanInProcess(string $corePath, string $command, array $params = []): array
 {
     if (!file_exists($corePath . '/vendor/autoload.php')) {
-        return [false, 'Folder vendor belum terpasang. Ekstrak vendor.zip atau jalankan Composer Install terlebih dahulu.'];
+        return [false, 'Folder vendor belum terpasang. Jalankan Composer Install terlebih dahulu.'];
     }
     if (!file_exists($corePath . '/bootstrap/app.php')) {
         return [false, 'Berkas bootstrap/app.php tidak ditemukan di folder core: ' . $corePath];
@@ -123,6 +123,267 @@ function runArtisanInProcess(string $corePath, string $command, array $params = 
         return [$exitCode === 0, $output !== '' ? $output : ("Perintah '{$command}' selesai dengan kode status: {$exitCode}")];
     } catch (\Throwable $ex) {
         return [false, 'Error Artisan (' . $command . '): ' . $ex->getMessage()];
+    }
+}
+
+/**
+ * Siapkan seluruh direktori storage dan bootstrap/cache dengan hak akses 0775.
+ */
+function prepareStorageDirectories(string $corePath): array
+{
+    $dirs = [
+        'storage',
+        'storage/app',
+        'storage/app/public',
+        'storage/app/private',
+        'storage/app/prds',
+        'storage/app/exports',
+        'storage/app/keystore',
+        'storage/framework',
+        'storage/framework/cache',
+        'storage/framework/cache/data',
+        'storage/framework/cache/composer',
+        'storage/framework/sessions',
+        'storage/framework/testing',
+        'storage/framework/views',
+        'storage/logs',
+        'storage/workspaces',
+        'storage/custom_domains',
+        'storage/builds',
+        'bootstrap/cache',
+    ];
+    $created = [];
+    $failed = [];
+    foreach ($dirs as $rel) {
+        $full = $corePath . '/' . $rel;
+        if (!is_dir($full)) {
+            if (@mkdir($full, 0775, true)) {
+                $created[] = "Dibuat: {$rel}";
+            } else {
+                $failed[] = "Gagal buat: {$rel}";
+            }
+        } else {
+            @chmod($full, 0775);
+            $created[] = "OK (0775): {$rel}";
+        }
+    }
+
+    $ok = empty($failed);
+    $status = $ok
+        ? 'Seluruh direktori storage dan bootstrap/cache berhasil disiapkan.'
+        : 'Sebagian direktori gagal dibuat/diubah hak aksesnya.';
+    return [$ok, $status, implode("\n", array_merge($failed, $created))];
+}
+
+/**
+ * Unduh composer-stable.phar dan jalankan composer install --no-dev lewat PHP tanpa terminal.
+ */
+function installVendorViaComposer(string $corePath): array
+{
+    @ignore_user_abort(true);
+    @set_time_limit(300);
+    if (@ini_set('memory_limit', '-1') === false) {
+        @ini_set('memory_limit', '1024M');
+    }
+
+    if (!file_exists($corePath . '/composer.json')) {
+        return [false, 'composer.json tidak ditemukan di ' . $corePath, ''];
+    }
+
+    $composerPhar = $corePath . '/composer.phar';
+    $logLines = [];
+
+    if (!is_file($composerPhar) || filesize($composerPhar) < 500000) {
+        $composerUrl = 'https://getcomposer.org/composer-stable.phar';
+        $pharBytes = false;
+
+        if (function_exists('curl_init')) {
+            $ch = curl_init($composerUrl);
+            curl_setopt_array($ch, [
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_FOLLOWLOCATION => true,
+                CURLOPT_TIMEOUT => 90,
+                CURLOPT_SSL_VERIFYPEER => true,
+                CURLOPT_USERAGENT => 'VibeCoder-WebInstaller/1.0',
+            ]);
+            $res = curl_exec($ch);
+            $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $curlErr = curl_error($ch);
+            curl_close($ch);
+            if ($res !== false && $httpCode >= 200 && $httpCode < 300) {
+                $pharBytes = $res;
+            } else {
+                $logLines[] = "cURL download composer.phar gagal (HTTP {$httpCode}): {$curlErr}";
+            }
+        }
+
+        if ($pharBytes === false && ini_get('allow_url_fopen')) {
+            $pharBytes = @file_get_contents($composerUrl);
+        }
+
+        if ($pharBytes === false || strlen($pharBytes) < 500000) {
+            return [
+                false,
+                'Gagal mengunduh composer-stable.phar dari getcomposer.org.',
+                implode("\n", $logLines) . "\nPastikan outbound HTTPS aktif atau gunakan metode cadangan ekstrak vendor.zip.",
+            ];
+        }
+
+        if (@file_put_contents($composerPhar, $pharBytes) === false) {
+            return [false, "Gagal menulis composer.phar ke {$corePath}.", ''];
+        }
+        $logLines[] = 'Berhasil mengunduh composer.phar (' . round(strlen($pharBytes) / 1024 / 1024, 2) . ' MB).';
+    } else {
+        $logLines[] = 'Menggunakan composer.phar yang sudah ada di ' . $composerPhar;
+    }
+
+    $composerHome = $corePath . '/storage/framework/cache/composer';
+    if (!is_dir($composerHome)) {
+        @mkdir($composerHome, 0755, true);
+    }
+    putenv('COMPOSER_HOME=' . $composerHome);
+    putenv('COMPOSER_ALLOW_SUPERUSER=1');
+    putenv('COMPOSER_MEMORY_LIMIT=-1');
+    putenv('COMPOSER_NO_INTERACTION=1');
+    $_ENV['COMPOSER_HOME'] = $composerHome;
+    $_SERVER['COMPOSER_HOME'] = $composerHome;
+
+    $ranComposer = false;
+    $composerOk = false;
+    $statusMsg = '';
+
+    // Metode Utama: Jalankan Composer in-process via Phar dengan --no-scripts agar aman meski proc_open dimatikan
+    if (class_exists('Phar')) {
+        try {
+            $prevCwd = getcwd();
+            @chdir($corePath);
+            require_once 'phar://' . $composerPhar . '/vendor/autoload.php';
+            $input = new \Symfony\Component\Console\Input\ArrayInput([
+                'command' => 'install',
+                '--no-dev' => true,
+                '--optimize-autoloader' => true,
+                '--prefer-dist' => true,
+                '--no-scripts' => true,
+                '--no-interaction' => true,
+                '--working-dir' => $corePath,
+            ]);
+            $output = new \Symfony\Component\Console\Output\BufferedOutput();
+            $application = new \Composer\Console\Application();
+            $application->setAutoExit(false);
+            $code = $application->run($input, $output);
+            if ($prevCwd) {
+                @chdir($prevCwd);
+            }
+            $logLines[] = trim($output->fetch());
+            $ranComposer = true;
+            $composerOk = ($code === 0 && file_exists($corePath . '/vendor/autoload.php'));
+            $statusMsg = $composerOk
+                ? 'Composer install (--no-dev) berhasil dan folder vendor sudah siap!'
+                : "Composer selesai dengan kode status {$code}. Periksa log di bawah.";
+        } catch (\Throwable $ce) {
+            $logLines[] = 'In-process Phar Composer kendala: ' . $ce->getMessage();
+        }
+    }
+
+    // Metode Fallback: proc_open bila Phar tidak tersedia
+    if (!$ranComposer && isPhpFunctionUsable('proc_open')) {
+        $cmd = 'php ' . escapeshellarg($composerPhar) . ' install --no-dev --optimize-autoloader --prefer-dist --no-scripts --no-interaction --working-dir=' . escapeshellarg($corePath) . ' 2>&1';
+        $spec = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+        $proc = @proc_open($cmd, $spec, $pipes, $corePath);
+        if (is_resource($proc)) {
+            fclose($pipes[0]);
+            $stdout = stream_get_contents($pipes[1]);
+            $stderr = stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $code = proc_close($proc);
+            $logLines[] = trim($stdout . "\n" . $stderr);
+            $composerOk = ($code === 0 && file_exists($corePath . '/vendor/autoload.php'));
+            $statusMsg = $composerOk
+                ? 'Composer install via proc_open berhasil!'
+                : "Composer proc_open selesai dengan kode {$code}.";
+        }
+    }
+
+    if (!$ranComposer && !$composerOk && empty($statusMsg)) {
+        $statusMsg = 'Ekstensi Phar dan proc_open sama-sama tidak aktif di server ini.';
+    }
+
+    // Karena kita memakai --no-scripts, jalankan package:discover murni via PHP jika vendor/ sudah terpasang
+    if ($composerOk && file_exists($corePath . '/vendor/autoload.php')) {
+        [$discOk, $discOut] = runArtisanInProcess($corePath, 'package:discover');
+        $logLines[] = '[artisan package:discover] ' . ($discOk ? 'OK' : 'PERINGATAN') . "\n" . $discOut;
+    }
+
+    return [$composerOk, $statusMsg, implode("\n", array_filter($logLines))];
+}
+
+/**
+ * Buat symlink public_html/storage -> core/storage/app/public atau konfirmasi rute fallback.
+ */
+function createStorageSymlink(string $corePath): array
+{
+    $target = $corePath . '/storage/app/public';
+    $link = __DIR__ . '/storage';
+    if (!is_dir($target)) {
+        @mkdir($target, 0775, true);
+    }
+    if (is_link($link)) {
+        return [true, 'Symlink public_html/storage sudah terpasang.', 'Target symlink saat ini: ' . (@readlink($link) ?: '(tidak terbaca)')];
+    }
+    if (file_exists($link)) {
+        return [true, 'Folder/file public_html/storage sudah ada.', "Catatan: jika folder ini bukan symlink, aplikasi tetap melayani berkas melalui rute fallback PHP /storage/{path} di routes/web.php."];
+    }
+    if (isPhpFunctionUsable('symlink') && @symlink($target, $link)) {
+        return [true, 'Symlink storage berhasil dibuat!', "Symlink: {$link} -> {$target}"];
+    }
+    return [
+        true,
+        'Fungsi symlink() dibatasi oleh hosting, namun rute fallback otomatis aktif.',
+        "routes/web.php memiliki rute fallback /storage/{path} yang membaca langsung dari {$target}. Gambar logo, avatar, dan artikel tetap tampil normal.",
+    ];
+}
+
+/**
+ * Uji koneksi database PDO berdasarkan file .env.
+ */
+function testDatabaseConnection(string $corePath, array $envVars): array
+{
+    $conn = strtolower((string) ($envVars['DB_CONNECTION'] ?? 'mysql'));
+    try {
+        if ($conn === 'sqlite') {
+            $dbPath = (string) ($envVars['DB_DATABASE'] ?? ($corePath . '/database/database.sqlite'));
+            if (!str_starts_with($dbPath, '/') && !preg_match('/^[A-Za-z]:/', $dbPath)) {
+                $dbPath = $corePath . '/' . ltrim($dbPath, '/\\');
+            }
+            $pdo = new \PDO('sqlite:' . $dbPath);
+            $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+            $tables = $pdo->query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")->fetchAll(\PDO::FETCH_COLUMN);
+            return [true, 'Koneksi SQLite berhasil (' . count($tables) . ' tabel ditemukan).', "Path SQLite: {$dbPath}\nDaftar tabel:\n- " . implode("\n- ", $tables)];
+        }
+
+        $host = (string) ($envVars['DB_HOST'] ?? '127.0.0.1');
+        $port = (string) ($envVars['DB_PORT'] ?? '3306');
+        $dbName = (string) ($envVars['DB_DATABASE'] ?? '');
+        $dbUser = (string) ($envVars['DB_USERNAME'] ?? '');
+        $dbPass = (string) ($envVars['DB_PASSWORD'] ?? '');
+        if ($dbName === '' || $dbUser === '') {
+            throw new \RuntimeException('DB_DATABASE atau DB_USERNAME belum diisi di berkas .env.');
+        }
+        $dsn = "mysql:host={$host};port={$port};dbname={$dbName};charset=utf8mb4";
+        $pdo = new \PDO($dsn, $dbUser, $dbPass, [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]);
+        $version = (string) $pdo->query('SELECT VERSION()')->fetchColumn();
+        $tables = $pdo->query('SHOW TABLES')->fetchAll(\PDO::FETCH_COLUMN);
+        $log = empty($tables)
+            ? 'Database masih kosong (0 tabel). Silakan impor database/cpanel_mysql_export.sql lewat phpMyAdmin, atau jalankan Artisan Migrate jika ingin install bersih.'
+            : "Daftar tabel:\n- " . implode("\n- ", $tables);
+        return [true, "Koneksi MySQL/MariaDB berhasil! Versi: {$version} (" . count($tables) . ' tabel).', $log];
+    } catch (\Throwable $dbe) {
+        return [
+            false,
+            'Koneksi database gagal: ' . $dbe->getMessage(),
+            'Periksa kembali nilai DB_CONNECTION, DB_HOST, DB_DATABASE, DB_USERNAME, dan DB_PASSWORD di ' . $corePath . '/.env',
+        ];
     }
 }
 
@@ -156,7 +417,7 @@ if ($isAuthenticated && ($_POST['action'] ?? '') === 'self_destruct') {
     $deletedSelf = @unlink(__FILE__);
     if ($deletedSelf) {
         header('Content-Type: text/html; charset=UTF-8');
-        echo '<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Installer Dihapus</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.box{max-width:520px;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:28px}</style></head><body><div class="box"><h2>Berkas deploy-setup.php telah dihapus</h2><p>Demi keamanan, skrip installer sudah dihapus permanen dari folder publik Anda. Anda dapat langsung membuka website utama sekarang.</p><p><a href="/" style="color:#38bdf8">Buka Halaman Utama</a></p></div></body></html>';
+        echo '<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Installer Dihapus</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.box{max-width:520px;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:28px}</style></head><body><div class="box"><h2>Berkas deploy-setup.php telah dihapus</h2><p>Demi keamanan, skrip installer sudah dihapus permanen dari folder publik Anda. Jangan lupa kosongkan juga <code>DEPLOY_SETUP_KEY=</code> di file <code>.env</code>.</p><p><a href="/" style="color:#38bdf8">Buka Halaman Utama</a></p></div></body></html>';
         exit;
     }
 }
@@ -169,6 +430,68 @@ if ($isAuthenticated && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['a
     $action = (string) $_POST['action'];
 
     switch ($action) {
+        case 'full_auto_install':
+            $stepsLog = [];
+            $overallOk = true;
+
+            // 1. Storage directories
+            [$okStorage, $msgStorage, $logStorage] = prepareStorageDirectories($corePath);
+            $stepsLog[] = "=== [1/5] Persiapan Direktori Storage & Cache ===\nStatus: " . ($okStorage ? 'OK' : 'GAGAL') . " - {$msgStorage}";
+            if (!$okStorage) {
+                $stepsLog[] = $logStorage;
+                $overallOk = false;
+            }
+
+            // 2. Vendor via Composer Online (hanya install jika vendor/autoload.php belum ada)
+            if (file_exists($corePath . '/vendor/autoload.php')) {
+                $stepsLog[] = "=== [2/5] Instalasi Vendor PHP ===\nStatus: SKIP - vendor/autoload.php sudah terpasang. (Gunakan tombol di Panel 2 jika ingin install ulang).";
+                $okVendor = true;
+            } else {
+                [$okVendor, $msgVendor, $logVendor] = installVendorViaComposer($corePath);
+                $stepsLog[] = "=== [2/5] Instalasi Vendor PHP via Composer Online ===\nStatus: " . ($okVendor ? 'OK' : 'GAGAL') . " - {$msgVendor}\n" . $logVendor;
+                if (!$okVendor) {
+                    $overallOk = false;
+                }
+            }
+
+            // 3. Symlink storage
+            [$okSym, $msgSym, $logSym] = createStorageSymlink($corePath);
+            $stepsLog[] = "=== [3/5] Symlink Storage Publik ===\nStatus: {$msgSym}\n{$logSym}";
+
+            // 4. Test DB
+            [$okDb, $msgDb, $logDb] = testDatabaseConnection($corePath, $envVars);
+            $stepsLog[] = "=== [4/5] Pengujian Koneksi Database ===\nStatus: " . ($okDb ? 'OK' : 'GAGAL') . " - {$msgDb}";
+            if (!$okDb) {
+                $stepsLog[] = $logDb;
+                $overallOk = false;
+            }
+
+            // 5. Artisan optimize:clear & cache
+            if ($okVendor && file_exists($corePath . '/vendor/autoload.php')) {
+                [$okClr, $outClr] = runArtisanInProcess($corePath, 'optimize:clear');
+                $stepsLog[] = "=== [5/5] Optimasi & Cache Produksi ===\n[optimize:clear] " . ($okClr ? 'OK' : 'GAGAL') . " - {$outClr}";
+                if (!$okClr) {
+                    $overallOk = false;
+                }
+                foreach (['config:cache', 'route:cache', 'view:cache'] as $cmd) {
+                    [$okCmd, $outCmd] = runArtisanInProcess($corePath, $cmd);
+                    $stepsLog[] = "[{$cmd}] " . ($okCmd ? 'OK' : 'GAGAL') . " - {$outCmd}";
+                    if (!$okCmd) {
+                        $overallOk = false;
+                    }
+                }
+            } else {
+                $stepsLog[] = "=== [5/5] Optimasi & Cache Produksi ===\nDilewati karena vendor/ belum siap.";
+                $overallOk = false;
+            }
+
+            $actionOk = $overallOk;
+            $actionStatus = $overallOk
+                ? 'Instalasi otomatis 1-klik selesai! Aplikasi siap diakses.'
+                : 'Instalasi 1-klik selesai dengan beberapa catatan/kendala. Periksa rincian log di bawah.';
+            $actionLog = implode("\n\n", $stepsLog);
+            break;
+
         case 'extract_vendor_zip':
             @set_time_limit(300);
             $zipCandidates = [
@@ -201,7 +524,6 @@ if ($isAuthenticated && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['a
                 break;
             }
 
-            // Deteksi apakah isi zip sudah berawalan "vendor/" atau langsung "autoload.php"
             $hasVendorPrefix = ($zip->locateName('vendor/autoload.php') !== false);
             $extractTarget = $hasVendorPrefix ? $corePath : ($corePath . '/vendor');
             if (!is_dir($extractTarget)) {
@@ -223,234 +545,19 @@ if ($isAuthenticated && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['a
             break;
 
         case 'download_and_run_composer':
-            @set_time_limit(300);
-            @ini_set('memory_limit', '1024M');
-
-            if (!file_exists($corePath . '/composer.json')) {
-                $actionOk = false;
-                $actionStatus = 'composer.json tidak ditemukan di ' . $corePath;
-                break;
-            }
-
-            $composerPhar = $corePath . '/composer.phar';
-            $logLines = [];
-
-            if (!is_file($composerPhar) || filesize($composerPhar) < 500000) {
-                $composerUrl = 'https://getcomposer.org/composer-stable.phar';
-                $pharBytes = false;
-
-                if (function_exists('curl_init')) {
-                    $ch = curl_init($composerUrl);
-                    curl_setopt_array($ch, [
-                        CURLOPT_RETURNTRANSFER => true,
-                        CURLOPT_FOLLOWLOCATION => true,
-                        CURLOPT_TIMEOUT => 90,
-                        CURLOPT_SSL_VERIFYPEER => true,
-                        CURLOPT_USERAGENT => 'VibeCoder-WebInstaller/1.0',
-                    ]);
-                    $res = curl_exec($ch);
-                    $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-                    $curlErr = curl_error($ch);
-                    curl_close($ch);
-                    if ($res !== false && $httpCode >= 200 && $httpCode < 300) {
-                        $pharBytes = $res;
-                    } else {
-                        $logLines[] = "cURL download composer.phar gagal (HTTP {$httpCode}): {$curlErr}";
-                    }
-                }
-
-                if ($pharBytes === false && ini_get('allow_url_fopen')) {
-                    $pharBytes = @file_get_contents($composerUrl);
-                }
-
-                if ($pharBytes === false || strlen($pharBytes) < 500000) {
-                    $actionOk = false;
-                    $actionStatus = 'Gagal mengunduh composer-stable.phar dari getcomposer.org.';
-                    $actionLog = implode("\n", $logLines) . "\nAlternatif terbaik: kompres folder vendor/ dari komputer lokal menjadi vendor.zip, unggah ke {$corePath}/vendor.zip, lalu klik tombol Ekstrak vendor.zip.";
-                    break;
-                }
-
-                if (@file_put_contents($composerPhar, $pharBytes) === false) {
-                    $actionOk = false;
-                    $actionStatus = "Gagal menulis composer.phar ke {$corePath}.";
-                    break;
-                }
-                $logLines[] = 'Berhasil mengunduh composer.phar (' . round(strlen($pharBytes) / 1024 / 1024, 2) . ' MB).';
-            } else {
-                $logLines[] = 'Menggunakan composer.phar yang sudah ada di ' . $composerPhar;
-            }
-
-            $composerHome = $corePath . '/storage/framework/cache/composer';
-            if (!is_dir($composerHome)) {
-                @mkdir($composerHome, 0755, true);
-            }
-            putenv('COMPOSER_HOME=' . $composerHome);
-            putenv('COMPOSER_ALLOW_SUPERUSER=1');
-            $_ENV['COMPOSER_HOME'] = $composerHome;
-            $_SERVER['COMPOSER_HOME'] = $composerHome;
-
-            $ranComposer = false;
-
-            // Metode 1: Jalankan Composer langsung via Phar in-process (berjalan walau exec/proc_open dimatikan cPanel)
-            if (class_exists('Phar')) {
-                try {
-                    $prevCwd = getcwd();
-                    @chdir($corePath);
-                    require_once 'phar://' . $composerPhar . '/vendor/autoload.php';
-                    $input = new \Symfony\Component\Console\Input\ArrayInput([
-                        'command' => 'install',
-                        '--no-dev' => true,
-                        '--optimize-autoloader' => true,
-                        '--no-interaction' => true,
-                        '--working-dir' => $corePath,
-                    ]);
-                    $output = new \Symfony\Component\Console\Output\BufferedOutput();
-                    $application = new \Composer\Console\Application();
-                    $application->setAutoExit(false);
-                    $code = $application->run($input, $output);
-                    if ($prevCwd) {
-                        @chdir($prevCwd);
-                    }
-                    $logLines[] = $output->fetch();
-                    $ranComposer = true;
-                    $actionOk = ($code === 0 && file_exists($corePath . '/vendor/autoload.php'));
-                    $actionStatus = $actionOk
-                        ? 'Composer install selesai dan folder vendor berhasil dibuat!'
-                        : "Composer selesai dengan kode status {$code}. Periksa log di bawah.";
-                } catch (\Throwable $ce) {
-                    $logLines[] = 'In-process Phar Composer kendala: ' . $ce->getMessage();
-                }
-            }
-
-            // Metode 2: Fallback jika proc_open tersedia
-            if (!$ranComposer && isPhpFunctionUsable('proc_open')) {
-                $cmd = 'php ' . escapeshellarg($composerPhar) . ' install --no-dev --optimize-autoloader --no-interaction --working-dir=' . escapeshellarg($corePath) . ' 2>&1';
-                $spec = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
-                $proc = @proc_open($cmd, $spec, $pipes, $corePath);
-                if (is_resource($proc)) {
-                    fclose($pipes[0]);
-                    $stdout = stream_get_contents($pipes[1]);
-                    $stderr = stream_get_contents($pipes[2]);
-                    fclose($pipes[1]);
-                    fclose($pipes[2]);
-                    $code = proc_close($proc);
-                    $logLines[] = trim($stdout . "\n" . $stderr);
-                    $actionOk = ($code === 0 && file_exists($corePath . '/vendor/autoload.php'));
-                    $actionStatus = $actionOk
-                        ? 'Composer install via proc_open berhasil!'
-                        : "Composer proc_open selesai dengan kode {$code}.";
-                }
-            }
-
-            $actionLog = implode("\n", array_filter($logLines));
+            [$actionOk, $actionStatus, $actionLog] = installVendorViaComposer($corePath);
             break;
 
         case 'prepare_storage':
-            $dirs = [
-                'storage',
-                'storage/app',
-                'storage/app/public',
-                'storage/app/private',
-                'storage/app/prds',
-                'storage/app/exports',
-                'storage/app/keystore',
-                'storage/framework',
-                'storage/framework/cache',
-                'storage/framework/cache/data',
-                'storage/framework/sessions',
-                'storage/framework/testing',
-                'storage/framework/views',
-                'storage/logs',
-                'storage/workspaces',
-                'storage/custom_domains',
-                'storage/builds',
-                'bootstrap/cache',
-            ];
-            $created = [];
-            $failed = [];
-            foreach ($dirs as $rel) {
-                $full = $corePath . '/' . $rel;
-                if (!is_dir($full)) {
-                    if (@mkdir($full, 0775, true)) {
-                        $created[] = "Dibuat: {$rel}";
-                    } else {
-                        $failed[] = "Gagal buat: {$rel}";
-                    }
-                } else {
-                    @chmod($full, 0775);
-                    $created[] = "OK (0775): {$rel}";
-                }
-            }
-            $actionOk = empty($failed);
-            $actionStatus = $actionOk
-                ? 'Seluruh direktori storage dan bootstrap/cache berhasil disiapkan.'
-                : 'Sebagian direktori gagal dibuat/diubah hak aksesnya.';
-            $actionLog = implode("\n", array_merge($failed, $created));
+            [$actionOk, $actionStatus, $actionLog] = prepareStorageDirectories($corePath);
             break;
 
         case 'test_db':
-            $conn = strtolower((string) ($envVars['DB_CONNECTION'] ?? 'mysql'));
-            try {
-                if ($conn === 'sqlite') {
-                    $dbPath = (string) ($envVars['DB_DATABASE'] ?? ($corePath . '/database/database.sqlite'));
-                    if (!str_starts_with($dbPath, '/') && !preg_match('/^[A-Za-z]:/', $dbPath)) {
-                        $dbPath = $corePath . '/' . ltrim($dbPath, '/\\');
-                    }
-                    $pdo = new \PDO('sqlite:' . $dbPath);
-                    $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
-                    $tables = $pdo->query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")->fetchAll(\PDO::FETCH_COLUMN);
-                    $actionOk = true;
-                    $actionStatus = 'Koneksi SQLite berhasil (' . count($tables) . ' tabel ditemukan).';
-                    $actionLog = "Path SQLite: {$dbPath}\nDaftar tabel:\n- " . implode("\n- ", $tables);
-                } else {
-                    $host = (string) ($envVars['DB_HOST'] ?? '127.0.0.1');
-                    $port = (string) ($envVars['DB_PORT'] ?? '3306');
-                    $dbName = (string) ($envVars['DB_DATABASE'] ?? '');
-                    $dbUser = (string) ($envVars['DB_USERNAME'] ?? '');
-                    $dbPass = (string) ($envVars['DB_PASSWORD'] ?? '');
-                    if ($dbName === '' || $dbUser === '') {
-                        throw new \RuntimeException('DB_DATABASE atau DB_USERNAME belum diisi di berkas .env.');
-                    }
-                    $dsn = "mysql:host={$host};port={$port};dbname={$dbName};charset=utf8mb4";
-                    $pdo = new \PDO($dsn, $dbUser, $dbPass, [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]);
-                    $version = (string) $pdo->query('SELECT VERSION()')->fetchColumn();
-                    $tables = $pdo->query('SHOW TABLES')->fetchAll(\PDO::FETCH_COLUMN);
-                    $actionOk = true;
-                    $actionStatus = "Koneksi MySQL/MariaDB berhasil! Versi: {$version} (" . count($tables) . ' tabel).';
-                    $actionLog = empty($tables)
-                        ? 'Database masih kosong (0 tabel). Silakan impor database/cpanel_mysql_export.sql lewat phpMyAdmin, atau jalankan Artisan Migrate jika ingin install bersih.'
-                        : "Daftar tabel:\n- " . implode("\n- ", $tables);
-                }
-            } catch (\Throwable $dbe) {
-                $actionOk = false;
-                $actionStatus = 'Koneksi database gagal: ' . $dbe->getMessage();
-                $actionLog = 'Periksa kembali nilai DB_CONNECTION, DB_HOST, DB_DATABASE, DB_USERNAME, dan DB_PASSWORD di ' . $envPath;
-            }
+            [$actionOk, $actionStatus, $actionLog] = testDatabaseConnection($corePath, $envVars);
             break;
 
         case 'storage_link':
-            $target = $corePath . '/storage/app/public';
-            $link = __DIR__ . '/storage';
-            if (!is_dir($target)) {
-                @mkdir($target, 0775, true);
-            }
-            if (is_link($link)) {
-                $actionOk = true;
-                $actionStatus = 'Symlink public_html/storage sudah terpasang.';
-                $actionLog = "Target symlink saat ini: " . (@readlink($link) ?: '(tidak terbaca)');
-            } elseif (file_exists($link)) {
-                $actionOk = true;
-                $actionStatus = 'Folder/file public_html/storage sudah ada.';
-                $actionLog = "Catatan: jika folder storage ini bukan symlink, aplikasi tetap dapat melayani berkas melalui rute fallback PHP /storage/{path} di routes/web.php.";
-            } elseif (isPhpFunctionUsable('symlink') && @symlink($target, $link)) {
-                $actionOk = true;
-                $actionStatus = 'Symlink storage berhasil dibuat!';
-                $actionLog = "Symlink: {$link} -> {$target}";
-            } else {
-                $actionOk = true;
-                $actionStatus = 'Fungsi symlink() dibatasi oleh hosting, namun aplikasi tetap aman berjalan.';
-                $actionLog = "routes/web.php sudah memiliki rute fallback otomatis /storage/{path} yang membaca langsung dari {$target}. Gambar logo, avatar, dan artikel akan tetap tampil normal.";
-            }
+            [$actionOk, $actionStatus, $actionLog] = createStorageSymlink($corePath);
             break;
 
         case 'artisan_migrate':
@@ -611,6 +718,8 @@ $composerPharExists = $corePath && is_file($corePath . '/composer.phar');
             text-decoration: none;
         }
         .btn:hover { background: var(--accent-hover); }
+        .btn-success { background: #059669; }
+        .btn-success:hover { background: #047857; }
         .btn-secondary { background: #374151; }
         .btn-secondary:hover { background: #4b5563; }
         .btn-danger { background: #dc2626; }
@@ -638,7 +747,7 @@ $composerPharExists = $corePath && is_file($corePath . '/composer.phar');
     <div class="header">
         <div>
             <h1>VibeCoder PaaS - Web Installer cPanel (Tanpa Terminal)</h1>
-            <p class="sub">Installer berbasis PHP untuk konfigurasi folder terpisah, instalasi <code>vendor/</code>, database, dan perintah Artisan.</p>
+            <p class="sub">Installer berbasis PHP untuk deploy Git Version Control, folder terpisah, instalasi <code>vendor/</code> via URL, dan perintah Artisan.</p>
         </div>
         <?php if ($isAuthenticated): ?>
             <div class="btn-row" style="margin-top:0">
@@ -651,7 +760,7 @@ $composerPharExists = $corePath && is_file($corePath . '/composer.phar');
     <?php if (!$corePath): ?>
         <div class="alert alert-err">
             <strong>Direktori core Laravel tidak ditemukan.</strong><br>
-            Pastikan Anda telah mengunggah folder inti proyek ke <code>/home/USER/web-builder-core</code> (sejajar dengan <code>public_html</code>), atau tentukan lokasi foldernya di bawah ini:
+            Pastikan Anda telah melakukan clone Git ke <code>/home/USER/web-builder-core</code> (sejajar dengan <code>public_html</code>), atau tentukan lokasi foldernya di bawah ini:
         </div>
         <div class="card">
             <form method="get">
@@ -719,7 +828,7 @@ $composerPharExists = $corePath && is_file($corePath . '/composer.phar');
                     <tr><td>Memory Limit</td><td><?= e((string) ini_get('memory_limit')) ?></td></tr>
                     <tr><td>Max Execution Time</td><td><?= e((string) ini_get('max_execution_time')) ?> detik</td></tr>
                     <tr><td>ZipArchive / Phar</td><td><?= class_exists('ZipArchive') ? '<span class="badge b-ok">Zip OK</span>' : '<span class="badge b-err">Zip Off</span>' ?> <?= class_exists('Phar') ? '<span class="badge b-ok">Phar OK</span>' : '<span class="badge b-warn">Phar Off</span>' ?></td></tr>
-                    <tr><td>Fungsi <code>symlink()</code> / <code>proc_open()</code></td><td><?= isPhpFunctionUsable('symlink') ? '<span class="badge b-ok">symlink OK</span>' : '<span class="badge b-warn">symlink Off (fallback aktif)</span>' ?> <?= isPhpFunctionUsable('proc_open') ? '<span class="badge b-ok">proc_open OK</span>' : '<span class="badge b-warn">proc_open Off</span>' ?></td></tr>
+                    <tr><td>Fungsi <code>symlink()</code> / <code>proc_open()</code></td><td><?= isPhpFunctionUsable('symlink') ? '<span class="badge b-ok">symlink OK</span>' : '<span class="badge b-warn">symlink Off (fallback aktif)</span>' ?> <?= isPhpFunctionUsable('proc_open') ? '<span class="badge b-ok">proc_open OK</span>' : '<span class="badge b-warn">proc_open Off (Phar mode aktif)</span>' ?></td></tr>
                 </table>
                 <table>
                     <tr><td>Folder Publik (<code>public_html</code>)</td><td><code><?= e(__DIR__) ?></code></td></tr>
@@ -740,30 +849,45 @@ $composerPharExists = $corePath && is_file($corePath . '/composer.phar');
             </div>
         </div>
 
-        <!-- PANEL 2: INSTALLER VENDOR -->
+        <!-- PANEL UTAMA: INSTALASI OTOMATIS 1-KLIK -->
+        <div class="card" style="border-color: rgba(16,185,129,0.45); background: linear-gradient(180deg, rgba(16,185,129,0.06), var(--card));">
+            <h2>Instalasi Otomatis 1-Klik (Direkomendasikan untuk Git Deploy)</h2>
+            <p class="sub">
+                Pastikan database sudah diimpor ke phpMyAdmin dan berkas <code>.env</code> di folder core sudah diisi dengan benar.
+                Tombol ini akan menjalankan secara berurutan: (1) Buat folder storage &amp; hak akses, (2) Unduh Composer &amp; install <code>vendor/</code> (<code>--no-dev</code>), (3) Buat symlink storage, (4) Tes koneksi DB, serta (5) Bersihkan &amp; cache produksi Laravel.
+            </p>
+            <form method="post" onsubmit="this.querySelector('button').disabled=true; this.querySelector('button').textContent='Sedang menginstall (mohon tunggu 1-3 menit)...';">
+                <input type="hidden" name="action" value="full_auto_install">
+                <div class="btn-row">
+                    <button type="submit" class="btn btn-success">1-Klik Install Semua (Vendor + Storage + Symlink + Cache)</button>
+                </div>
+            </form>
+        </div>
+
+        <!-- PANEL 2: INSTALLER VENDOR MANUAL / INDIVIDUAL -->
         <div class="card">
-            <h2>2. Instalasi Pustaka PHP (<code>vendor/</code>) Tanpa Terminal</h2>
-            <p class="sub">Pilih salah satu dari dua metode berikut untuk memasang folder <code>vendor/</code> di <code><?= e($corePath) ?></code>:</p>
+            <h2>2. Instalasi Pustaka PHP (<code>vendor/</code>) Secara Terpisah</h2>
+            <p class="sub">Gunakan metode utama online di bawah ini jika ingin menjalankan pemasangan <code>vendor/</code> saja di <code><?= e($corePath) ?></code>:</p>
             <div class="grid-2" style="margin-top:12px;">
-                <div style="border:1px solid var(--border); padding:14px; border-radius:10px;">
-                    <strong>Metode A (Paling Cepat &amp; Stabil): Ekstrak <code>vendor.zip</code></strong>
-                    <p class="sub">Kompres folder <code>vendor/</code> di komputer lokal menjadi <code>vendor.zip</code>, lalu unggah via File Manager ke <code><?= e($corePath) ?>/vendor.zip</code>.</p>
-                    <p style="font-size:0.85rem;margin:8px 0 0;">Status <code>vendor.zip</code>: <?= $vendorZipExists ? '<span class="badge b-ok">Ditemukan &amp; Siap Ekstrak</span>' : '<span class="badge b-warn">Belum diunggah</span>' ?></p>
-                    <form method="post">
-                        <input type="hidden" name="action" value="extract_vendor_zip">
+                <div style="border:1px solid rgba(59,130,246,0.4); padding:14px; border-radius:10px;">
+                    <strong>Metode Utama (Online via URL, Tanpa ZIP): <code>composer.phar</code></strong>
+                    <p class="sub">Mengunduh Composer resmi langsung ke server dan menjalankan <code>composer install --no-dev --prefer-dist --no-scripts</code> murni via PHP tanpa terminal (disarankan <code>memory_limit &ge; 512M</code>).</p>
+                    <p style="font-size:0.85rem;margin:8px 0 0;">Status <code>composer.phar</code>: <?= $composerPharExists ? '<span class="badge b-ok">Sudah ada</span>' : '<span class="badge b-warn">Akan diunduh otomatis</span>' ?></p>
+                    <form method="post" onsubmit="this.querySelector('button').disabled=true; this.querySelector('button').textContent='Sedang memproses Composer...';">
+                        <input type="hidden" name="action" value="download_and_run_composer">
                         <div class="btn-row">
-                            <button type="submit" class="btn">Ekstrak vendor.zip Sekarang</button>
+                            <button type="submit" class="btn">Unduh &amp; Jalankan Composer Install</button>
                         </div>
                     </form>
                 </div>
                 <div style="border:1px solid var(--border); padding:14px; border-radius:10px;">
-                    <strong>Metode B (Otomatis Online): Unduh &amp; Jalankan <code>composer.phar</code></strong>
-                    <p class="sub">Mengunduh Composer resmi langsung ke server dan menjalankan <code>composer install --no-dev</code> lewat PHP tanpa butuh terminal (butuh <code>memory_limit &ge; 512M</code>).</p>
-                    <p style="font-size:0.85rem;margin:8px 0 0;">Status <code>composer.phar</code>: <?= $composerPharExists ? '<span class="badge b-ok">Sudah ada</span>' : '<span class="badge b-warn">Akan diunduh otomatis</span>' ?></p>
+                    <strong>Metode Cadangan: Ekstrak <code>vendor.zip</code></strong>
+                    <p class="sub">Khusus jika hosting membatasi RAM PHP &lt; 256MB atau memblokir unduhan Composer: unggah <code>vendor.zip</code> ke <code><?= e($corePath) ?>/vendor.zip</code> lalu ekstrak di sini.</p>
+                    <p style="font-size:0.85rem;margin:8px 0 0;">Status <code>vendor.zip</code>: <?= $vendorZipExists ? '<span class="badge b-ok">Ditemukan &amp; Siap Ekstrak</span>' : '<span class="badge b-warn">Belum diunggah</span>' ?></p>
                     <form method="post">
-                        <input type="hidden" name="action" value="download_and_run_composer">
+                        <input type="hidden" name="action" value="extract_vendor_zip">
                         <div class="btn-row">
-                            <button type="submit" class="btn btn-secondary">Unduh &amp; Jalankan Composer Install</button>
+                            <button type="submit" class="btn btn-secondary">Ekstrak vendor.zip</button>
                         </div>
                     </form>
                 </div>
@@ -822,7 +946,9 @@ $composerPharExists = $corePath && is_file($corePath . '/composer.phar');
         <!-- PANEL 5: PEMBERSIHAN KEAMANAN -->
         <div class="card" style="border-color: rgba(239,68,68,0.4);">
             <h2>5. Pembersihan Akhir &amp; Keamanan Produksi</h2>
-            <p class="sub">Setelah seluruh proses setup selesai dan website berjalan normal, hapus arsip instalasi dan hapus berkas <code>deploy-setup.php</code> ini demi keamanan.</p>
+            <p class="sub">
+                Setelah seluruh proses setup selesai dan website berjalan normal: (1) Hapus <code>vendor.zip</code> &amp; <code>composer.phar</code>, (2) Hapus permanen <code>deploy-setup.php</code> ini, dan (3) Hapus/kosongkan baris <code>DEPLOY_SETUP_KEY=</code> di file <code>.env</code> folder core agar saat deploy ulang lewat Git (<code>.cpanel.yml</code>) di masa mendatang, skrip installer tetap terkunci otomatis.
+            </p>
             <div class="btn-row">
                 <form method="post">
                     <input type="hidden" name="action" value="cleanup_archives">
