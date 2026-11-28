@@ -176,6 +176,21 @@ function prepareStorageDirectories(string $corePath): array
 }
 
 /**
+ * Hapus berkas cache lama di bootstrap/cache agar provider dev (misal Collision) tidak dipanggil di produksi.
+ */
+function purgeStaleBootstrapCache(string $corePath): array
+{
+    $removed = [];
+    foreach (['packages.php', 'services.php', 'config.php', 'routes-v7.php'] as $file) {
+        $full = $corePath . '/bootstrap/cache/' . $file;
+        if (is_file($full) && @unlink($full)) {
+            $removed[] = 'Dihapus cache lama: bootstrap/cache/' . $file;
+        }
+    }
+    return $removed;
+}
+
+/**
  * Unduh composer-stable.phar dan jalankan composer install --no-dev lewat PHP tanpa terminal.
  */
 function installVendorViaComposer(string $corePath): array
@@ -309,8 +324,12 @@ function installVendorViaComposer(string $corePath): array
         $statusMsg = 'Ekstensi Phar dan proc_open sama-sama tidak aktif di server ini.';
     }
 
-    // Karena kita memakai --no-scripts, jalankan package:discover murni via PHP jika vendor/ sudah terpasang
+    // Hapus cache lama (misal sisa packages.php yang masih memuat Collision dev provider), lalu jalankan package:discover
     if ($composerOk && file_exists($corePath . '/vendor/autoload.php')) {
+        $purged = purgeStaleBootstrapCache($corePath);
+        foreach ($purged as $pLine) {
+            $logLines[] = $pLine;
+        }
         [$discOk, $discOut] = runArtisanInProcess($corePath, 'package:discover');
         $logLines[] = '[artisan package:discover] ' . ($discOk ? 'OK' : 'PERINGATAN') . "\n" . $discOut;
     }
@@ -466,20 +485,31 @@ if ($isAuthenticated && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['a
                 $overallOk = false;
             }
 
-            // 5. Artisan optimize:clear & cache
+            // 5. Purge stale bootstrap/cache, package:discover, optimize:clear & cache
             if ($okVendor && file_exists($corePath . '/vendor/autoload.php')) {
+                $purged = purgeStaleBootstrapCache($corePath);
+                $step5Logs = ["=== [5/5] Optimasi & Cache Produksi ==="];
+                if (!empty($purged)) {
+                    $step5Logs[] = implode("\n", $purged);
+                }
+                [$okDisc, $outDisc] = runArtisanInProcess($corePath, 'package:discover');
+                $step5Logs[] = '[package:discover] ' . ($okDisc ? 'OK' : 'GAGAL') . " - {$outDisc}";
+                if (!$okDisc) {
+                    $overallOk = false;
+                }
                 [$okClr, $outClr] = runArtisanInProcess($corePath, 'optimize:clear');
-                $stepsLog[] = "=== [5/5] Optimasi & Cache Produksi ===\n[optimize:clear] " . ($okClr ? 'OK' : 'GAGAL') . " - {$outClr}";
+                $step5Logs[] = '[optimize:clear] ' . ($okClr ? 'OK' : 'GAGAL') . " - {$outClr}";
                 if (!$okClr) {
                     $overallOk = false;
                 }
                 foreach (['config:cache', 'route:cache', 'view:cache'] as $cmd) {
                     [$okCmd, $outCmd] = runArtisanInProcess($corePath, $cmd);
-                    $stepsLog[] = "[{$cmd}] " . ($okCmd ? 'OK' : 'GAGAL') . " - {$outCmd}";
+                    $step5Logs[] = "[{$cmd}] " . ($okCmd ? 'OK' : 'GAGAL') . " - {$outCmd}";
                     if (!$okCmd) {
                         $overallOk = false;
                     }
                 }
+                $stepsLog[] = implode("\n", $step5Logs);
             } else {
                 $stepsLog[] = "=== [5/5] Optimasi & Cache Produksi ===\nDilewati karena vendor/ belum siap.";
                 $overallOk = false;
@@ -571,8 +601,16 @@ if ($isAuthenticated && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['a
             break;
 
         case 'artisan_optimize_clear':
-            [$actionOk, $actionLog] = runArtisanInProcess($corePath, 'optimize:clear');
-            $actionStatus = $actionOk ? 'Seluruh cache konfigurasi, route, dan view berhasil dibersihkan.' : 'Gagal membersihkan cache.';
+            $purged = purgeStaleBootstrapCache($corePath);
+            [$discOk, $discOut] = runArtisanInProcess($corePath, 'package:discover');
+            [$actionOk, $clrOut] = runArtisanInProcess($corePath, 'optimize:clear');
+            $actionOk = $actionOk && $discOk;
+            $actionLog = trim(implode("\n", array_filter([
+                !empty($purged) ? implode("\n", $purged) : null,
+                "[package:discover] " . ($discOk ? 'OK' : 'GAGAL') . "\n" . $discOut,
+                "[optimize:clear] " . $clrOut,
+            ])));
+            $actionStatus = $actionOk ? 'Seluruh cache lama, packages discovery, dan cache Laravel berhasil dibersihkan.' : 'Gagal membersihkan cache.';
             break;
 
         case 'artisan_optimize_cache':
