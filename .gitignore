@@ -40,4 +40,6 @@ yarn-error.log
 /workspaces
 database/*.sqlite
 database/*.sqlite-journal
+database/*.sql
+/vendor.zip
 *.log
