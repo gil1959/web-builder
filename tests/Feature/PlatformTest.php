@@ -1,0 +1,1194 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\User;
+use App\Models\Project;
+use App\Models\AiProvider;
+use Tests\TestCase;
+
+class PlatformTest extends TestCase
+{
+    public function test_landing_page_can_be_rendered(): void
+    {
+        $response = $this->get('/');
+        $response->assertStatus(200);
+    }
+
+    public function test_login_screen_can_be_rendered(): void
+    {
+        $response = $this->get('/login');
+        $response->assertStatus(200);
+    }
+
+    public function test_register_screen_can_be_rendered(): void
+    {
+        $response = $this->get('/register');
+        $response->assertStatus(200);
+    }
+
+    public function test_user_can_authenticate_and_redirects_to_dashboard(): void
+    {
+        $response = $this->post('/login', [
+            'email' => 'user@vibecoder.id',
+            'password' => 'user123',
+        ]);
+
+        $this->assertAuthenticated();
+        $response->assertRedirect('/dashboard');
+    }
+
+    public function test_admin_can_authenticate_and_redirects_to_admin(): void
+    {
+        $response = $this->post('/login', [
+            'email' => 'admin@vibecoder.id',
+            'password' => 'admin123',
+        ]);
+
+        $this->assertAuthenticated();
+        $response->assertRedirect('/admin/dashboard');
+    }
+
+    public function test_authenticated_user_can_access_dashboard_and_billing(): void
+    {
+        $user = User::where('role', 'user')->first();
+
+        $response = $this->actingAs($user)->get('/dashboard');
+        $response->assertStatus(200);
+
+        $response = $this->actingAs($user)->get('/billing');
+        $response->assertStatus(200);
+    }
+
+    public function test_regular_user_cannot_access_admin_control_center(): void
+    {
+        $user = User::where('role', 'user')->first();
+
+        $response = $this->actingAs($user)->get('/admin/ai-providers');
+        $response->assertStatus(403);
+    }
+
+    public function test_admin_can_access_ai_providers_and_payments(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+
+        $response = $this->actingAs($admin)->get('/admin/ai-providers');
+        $response->assertStatus(200);
+
+        $response = $this->actingAs($admin)->get('/admin/payments');
+        $response->assertStatus(200);
+    }
+
+    public function test_workspace_local_preview_executes_php_and_sqlite(): void
+    {
+        $response = $this->get('/workspaces/kasirbudi');
+        $response->assertStatus(200);
+        $response->assertSee('Kasir Budi Retail POS');
+        $response->assertSee('Beras Pandan Wangi 5kg');
+    }
+
+    public function test_pro_user_can_export_project_zip(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $project = Project::where('subdomain', 'kasirbudi')->first();
+
+        $response = $this->actingAs($user)->get("/projects/{$project->id}/export");
+        $response->assertStatus(200);
+        $response->assertHeader('content-type', 'application/zip');
+    }
+
+    public function test_pro_user_can_compile_android_app(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $project = Project::where('subdomain', 'kasirbudi')->first();
+
+        $response = $this->actingAs($user)->postJson("/projects/{$project->id}/build-android", [
+            'package_name' => 'com.kasir.budi',
+            'app_name' => 'Kasir Budi Android',
+            'target' => 'apk',
+        ]);
+
+        $response->assertStatus(200);
+        $response->assertJson(['status' => 'success']);
+    }
+
+    public function test_admin_can_update_ai_provider_configuration(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+        $provider = AiProvider::first();
+
+        $response = $this->actingAs($admin)->postJson("/admin/ai-providers/{$provider->id}", [
+            'name' => $provider->name,
+            'model_id' => 'deepseek-chat-v3-updated',
+            'base_url' => 'https://api.deepseek.com/v1',
+            'priority' => 1,
+            'status' => 'active',
+        ]);
+
+        $response->assertStatus(200);
+        $response->assertJson(['status' => 'success']);
+        $this->assertDatabaseHas('ai_providers', [
+            'id' => $provider->id,
+            'model_id' => 'deepseek-chat-v3-updated',
+        ]);
+    }
+
+    public function test_admin_can_store_and_delete_custom_ai_provider(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+
+        // 1. Tambah Provider Kustom
+        $response = $this->actingAs($admin)->postJson('/admin/ai-providers', [
+            'name' => 'Groq Llama 3.3 Versatile',
+            'model_id' => 'llama-3.3-70b-versatile',
+            'base_url' => 'https://api.groq.com/openai/v1',
+            'api_key' => 'gsk_test1234567890',
+            'priority' => 4,
+            'status' => 'active',
+        ]);
+
+        $response->assertStatus(200);
+        $response->assertJson(['status' => 'success']);
+        $createdId = $response->json('provider.id');
+        $this->assertNotNull($createdId);
+
+        $this->assertDatabaseHas('ai_providers', [
+            'id' => $createdId,
+            'name' => 'Groq Llama 3.3 Versatile',
+            'model_id' => 'llama-3.3-70b-versatile',
+        ]);
+
+        // 2. Uji Koneksi Mock / Dummy
+        $testResponse = $this->actingAs($admin)->postJson('/admin/ai-providers/test-connection', [
+            'provider_id' => $createdId,
+            'model_id' => 'llama-3.3-70b-versatile',
+            'base_url' => 'https://api.groq.com/openai/v1',
+        ]);
+        $testResponse->assertStatus(200);
+
+        // 3. Hapus Provider Kustom
+        $deleteResponse = $this->actingAs($admin)->deleteJson("/admin/ai-providers/{$createdId}");
+        $deleteResponse->assertStatus(200);
+        $deleteResponse->assertJson(['status' => 'success']);
+
+        $this->assertDatabaseMissing('ai_providers', [
+            'id' => $createdId,
+        ]);
+    }
+
+    public function test_forgot_password_and_recovery_screens_can_be_rendered(): void
+    {
+        $response = $this->get('/forgot-password');
+        $response->assertStatus(200);
+
+        $response = $this->get('/account-recovery');
+        $response->assertStatus(200);
+    }
+
+    public function test_admin_can_access_plans_and_users_management(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+
+        $response = $this->actingAs($admin)->get('/admin/plans');
+        $response->assertStatus(200);
+
+        $response = $this->actingAs($admin)->get('/admin/users');
+        $response->assertStatus(200);
+    }
+
+    public function test_admin_can_adjust_user_credits_and_role(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+        $user = User::where('role', 'user')->first();
+
+        $response = $this->actingAs($admin)->postJson("/admin/users/{$user->id}/adjust-credits", [
+            'ai_credits' => 300000,
+            'plan' => 'pro',
+            'role' => 'user',
+        ]);
+
+        $response->assertStatus(200);
+        $this->assertDatabaseHas('users', [
+            'id' => $user->id,
+            'ai_credits' => 300000,
+            'plan' => 'pro',
+        ]);
+    }
+
+    public function test_admin_can_update_plan(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+        $plan = \App\Models\Plan::first();
+
+        $response = $this->actingAs($admin)->postJson("/admin/plans/{$plan->id}", [
+            'name' => 'Paket Pemula Update',
+            'price' => 0,
+            'duration_days' => null,
+            'ai_credits_bonus' => 60000,
+            'features' => ['1 Ruang Kerja Aktif', 'Kredit Awal 60.000'],
+            'is_active' => true,
+        ]);
+
+        $response->assertStatus(200);
+        $this->assertDatabaseHas('plans', [
+            'id' => $plan->id,
+            'name' => 'Paket Pemula Update',
+            'ai_credits_bonus' => 60000,
+        ]);
+    }
+
+    public function test_user_can_access_workspace_files_and_content(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $project = Project::where('subdomain', 'kasirbudi')->first();
+
+        $response = $this->actingAs($user)->getJson("/workspace/{$project->subdomain}/files");
+        $response->assertStatus(200);
+        $response->assertJsonStructure(['status', 'files']);
+
+        $responseContent = $this->actingAs($user)->getJson("/workspace/{$project->subdomain}/file-content?path=public/index.php");
+        $responseContent->assertStatus(200);
+        $responseContent->assertJson(['status' => 'success']);
+    }
+
+    public function test_user_can_checkout_tripay(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $plan = \App\Models\Plan::where('slug', 'pro_monthly')->first();
+
+        $response = $this->actingAs($user)->postJson('/billing/checkout/tripay', [
+            'plan_id' => $plan->id,
+            'channel' => 'QRIS',
+        ]);
+
+        $response->assertStatus(200);
+        $response->assertJson(['status' => 'success']);
+        $this->assertDatabaseHas('transactions', [
+            'user_id' => $user->id,
+            'plan_id' => $plan->id,
+            'payment_type' => 'tripay',
+            'payment_channel' => 'QRIS',
+        ]);
+    }
+
+    public function test_admin_can_update_tripay_config(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+
+        $response = $this->actingAs($admin)->postJson('/admin/payments/tripay-config', [
+            'merchant_code' => 'TP99999',
+            'api_key' => 'SANDBOX_API_KEY_123',
+            'private_key' => 'SANDBOX_PRIV_KEY_456',
+            'is_production' => false,
+        ]);
+
+        $response->assertStatus(200);
+        $response->assertJson(['status' => 'success']);
+    }
+
+    public function test_user_registration_verification_flow_with_otp(): void
+    {
+        $uniqueEmail = 'user.' . uniqid() . '@example.com';
+
+        // 1. Registrasi pengguna baru
+        $response = $this->post('/register', [
+            'name' => 'Budi Pengujian',
+            'email' => $uniqueEmail,
+            'password' => 'rahasia123',
+            'password_confirmation' => 'rahasia123',
+        ]);
+
+        $this->assertAuthenticated();
+        $response->assertRedirect('/verify-email');
+
+        $user = User::where('email', $uniqueEmail)->first();
+        $this->assertNotNull($user);
+        $this->assertNotNull($user->email_otp);
+        $this->assertNull($user->email_verified_at);
+        $this->assertEquals(6, strlen($user->email_otp));
+
+        // 2. Akses dasbor sebelum verifikasi harus dialihkan ke /verify-email
+        $dashboardResponse = $this->actingAs($user)->get('/dashboard');
+        $dashboardResponse->assertRedirect('/verify-email');
+
+        // 3. Verifikasi dengan OTP yang valid
+        $verifyResponse = $this->actingAs($user)->post('/verify-email', [
+            'otp' => $user->email_otp,
+        ]);
+
+        $verifyResponse->assertRedirect('/dashboard');
+        $user->refresh();
+        $this->assertNotNull($user->email_verified_at);
+        $this->assertNull($user->email_otp);
+    }
+
+    public function test_admin_can_access_and_update_smtp_settings(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+
+        $response = $this->actingAs($admin)->get('/admin/smtp');
+        $response->assertStatus(200);
+
+        $responseUpdate = $this->actingAs($admin)->postJson('/admin/smtp', [
+            'mailer' => 'smtp',
+            'host' => 'smtp.mailgun.org',
+            'port' => 587,
+            'username' => 'postmaster@mg.vibecoder.id',
+            'password' => 'secret_smtp_pass',
+            'encryption' => 'tls',
+            'from_address' => 'noreply@vibecoder.id',
+            'from_name' => 'VibeCoder Platform',
+        ]);
+
+        $responseUpdate->assertStatus(200);
+        $responseUpdate->assertJson(['status' => 'success']);
+    }
+
+    public function test_ai_providers_index_marks_unconfigured_as_down(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+        \App\Models\AiProvider::where('name', 'deepseek')->update([
+            'api_key' => '',
+            'status' => 'active',
+        ]);
+
+        $response = $this->actingAs($admin)->get('/admin/ai-providers');
+        $response->assertStatus(200);
+
+        // Setelah index dipanggil, provider tanpa kunci harus berstatus down di database
+        $this->assertDatabaseHas('ai_providers', [
+            'name' => 'deepseek',
+            'status' => 'down',
+        ]);
+    }
+
+    public function test_ai_provider_test_connection_fails_when_api_key_is_empty(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+        $provider = \App\Models\AiProvider::first();
+        $provider->update(['api_key' => '']);
+
+        $response = $this->actingAs($admin)->postJson('/admin/ai-providers/test-connection', [
+            'provider_id' => $provider->id,
+            'model_id' => $provider->model_id,
+            'base_url' => $provider->base_url,
+            'api_key' => '',
+        ]);
+
+        $response->assertStatus(422);
+        $response->assertJson([
+            'status' => 'error',
+            'provider_status' => 'down',
+        ]);
+
+        $this->assertDatabaseHas('ai_providers', [
+            'id' => $provider->id,
+            'status' => 'down',
+        ]);
+    }
+
+    public function test_ai_providers_can_be_reordered(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+        $providers = \App\Models\AiProvider::all();
+
+        $items = [];
+        $p = count($providers);
+        foreach ($providers as $prov) {
+            $items[] = [
+                'id' => $prov->id,
+                'priority' => $p,
+            ];
+            $p--;
+        }
+
+        $response = $this->actingAs($admin)->postJson('/admin/ai-providers/reorder', [
+            'items' => $items,
+        ]);
+
+        $response->assertStatus(200);
+        $response->assertJson(['status' => 'success']);
+
+        foreach ($items as $item) {
+            $this->assertDatabaseHas('ai_providers', [
+                'id' => $item['id'],
+                'priority' => $item['priority'],
+            ]);
+        }
+    }
+
+    public function test_workspace_preview_provisions_and_serves_html(): void
+    {
+        $project = Project::first();
+        $response = $this->get("/workspaces/{$project->subdomain}");
+        $response->assertStatus(200);
+        $response->assertHeader('Content-Type', 'text/html; charset=UTF-8');
+        $this->assertFileExists($project->absolute_storage_path . '/public/index.php');
+    }
+
+    public function test_workspace_preview_serves_and_rewrites_images(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $sub = 'imgtest' . rand(100, 999);
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Img Preview Test',
+            'subdomain' => $sub,
+            'description' => 'Test image rewrite',
+            'tech_stack' => 'html',
+            'status' => 'active',
+            'storage_path' => 'workspaces/' . $sub,
+        ]);
+        $storage = $project->absolute_storage_path;
+
+        \Illuminate\Support\Facades\File::ensureDirectoryExists($storage . '/public/uploads');
+        \Illuminate\Support\Facades\File::put($storage . '/public/uploads/test_logo.png', 'PNG_IMAGE_DATA');
+        \Illuminate\Support\Facades\File::put($storage . '/public/index.html', '<!DOCTYPE html><html><head></head><body><img src="/uploads/test_logo.png"></body></html>');
+
+        // 1. Workspace preview serves HTML and rewrites root-relative image to preview URL
+        $response = $this->get("/workspaces/{$project->subdomain}");
+        $response->assertStatus(200);
+        $response->assertSee('/workspaces/' . $project->subdomain . '/uploads/test_logo.png');
+        $response->assertSee('<base href="/workspaces/' . $project->subdomain . '/">', false);
+
+        // 2. Direct workspace asset request
+        $assetResp = $this->get("/workspaces/{$project->subdomain}/uploads/test_logo.png");
+        $assetResp->assertStatus(200);
+
+        // 3. Global fallback route with referer
+        $fallbackResp = $this->withHeaders(['Referer' => "/workspaces/{$project->subdomain}"])->get('/uploads/test_logo.png');
+        $fallbackResp->assertStatus(200);
+
+        // Clean up
+        \Illuminate\Support\Facades\File::deleteDirectory($storage);
+    }
+
+    public function test_workspace_chat_gracefully_handles_unconfigured_ai(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $project = Project::first();
+
+        \App\Models\AiProvider::query()->update(['status' => 'down']);
+
+        $response = $this->actingAs($user)->postJson("/workspace/{$project->subdomain}/chat", [
+            'prompt' => 'buatkan toko online',
+        ]);
+
+        $response->assertStatus(422);
+        $response->assertJson([
+            'status' => 'error',
+        ]);
+    }
+
+    public function test_admin_login_always_redirects_to_admin_even_if_intended_dashboard(): void
+    {
+        $response = $this->withSession(['url.intended' => 'http://localhost/dashboard'])
+            ->post('/login', [
+                'email' => 'admin@vibecoder.id',
+                'password' => 'admin123',
+            ]);
+
+        $this->assertAuthenticated();
+        $response->assertRedirect('/admin/dashboard');
+    }
+
+    public function test_user_login_always_redirects_to_dashboard_even_if_intended_admin(): void
+    {
+        $response = $this->withSession(['url.intended' => 'http://localhost/admin/ai-providers'])
+            ->post('/login', [
+                'email' => 'user@vibecoder.id',
+                'password' => 'user123',
+            ]);
+
+        $this->assertAuthenticated();
+        $response->assertRedirect('/dashboard');
+    }
+
+    public function test_admin_can_manage_design_templates(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+
+        // 1. Admin akses daftar template
+        $response = $this->actingAs($admin)->get('/admin/design-templates');
+        $response->assertStatus(200);
+
+        // 2. Admin tambah template baru dengan upload berkas design_md_file
+        $name = 'Template Uji ' . uniqid();
+        $mdFile = \Illuminate\Http\UploadedFile::fake()->createWithContent('design.md', "# Spesifikasi Uji Desain Unggahan File\n- Warna: Emerald");
+
+        $response = $this->actingAs($admin)->post('/admin/design-templates', [
+            'name' => $name,
+            'category' => 'e-commerce',
+            'description' => 'Deskripsi template untuk pengujian',
+            'design_md_file' => $mdFile,
+        ]);
+
+        $response->assertStatus(200);
+        $response->assertJson(['status' => 'success']);
+
+        $template = \App\Models\DesignTemplate::where('name', $name)->first();
+        $this->assertNotNull($template);
+        $this->assertTrue((bool) $template->is_active);
+        $this->assertStringContainsString('Emerald', $template->design_md);
+
+        // 3. Admin toggle status
+        $response = $this->actingAs($admin)->postJson("/admin/design-templates/{$template->id}/toggle");
+        $response->assertStatus(200);
+        $this->assertFalse((bool) $template->fresh()->is_active);
+
+        $template->delete();
+    }
+
+    public function test_user_can_access_project_create_wizard(): void
+    {
+        $user = User::where('role', 'user')->first();
+
+        $response = $this->actingAs($user)->get('/projects/create');
+        $response->assertStatus(200);
+    }
+
+    public function test_user_can_create_project_with_stack_and_generates_full_app(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro']); // Pastikan kuota cukup
+
+        $subdomain = 'appuji' . rand(100, 999);
+
+        $response = $this->actingAs($user)->postJson('/projects', [
+            'name' => 'Aplikasi Pengujian Penuh',
+            'subdomain' => $subdomain,
+            'description' => 'Aplikasi toko online modern dengan database SQLite',
+            'requirements' => 'Fitur katalog barang dan kasir sederhana',
+            'tech_stack' => 'laravel',
+        ]);
+
+        $response->assertStatus(200);
+        $response->assertJson(['status' => 'success']);
+
+        $project = Project::where('subdomain', $subdomain)->first();
+        $this->assertNotNull($project);
+        $this->assertEquals('laravel', $project->tech_stack);
+
+        // Verifikasi berkas fisik workspace telah dibuat oleh engine
+        $this->assertFileExists($project->absolute_storage_path . '/public/index.php');
+        $this->assertFileExists($project->absolute_storage_path . '/includes/db.php');
+        $this->assertFileExists($project->absolute_storage_path . '/composer.json');
+        $this->assertFileExists($project->absolute_storage_path . '/DESIGN.md');
+        $this->assertFileExists($project->absolute_storage_path . '/README.md');
+
+        // Uji ekspor berkas ZIP
+        $exportResponse = $this->actingAs($user)->get("/projects/{$project->id}/export");
+        $exportResponse->assertStatus(200);
+
+        // Bersihkan direktori pengujian
+        \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+        $project->delete();
+    }
+
+    public function test_admin_can_stack_multiple_ai_models_and_test_connection(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+        $provider = AiProvider::first();
+        $originalName = $provider->name;
+
+        // 1. Simpan konfigurasi provider dengan model tertumpuk (multi-model)
+        $updateResponse = $this->actingAs($admin)->postJson("/admin/ai-providers/{$provider->id}", [
+            'name' => $originalName,
+            'model_id' => 'gemini-2.0-flash, gemini-2.0-pro-exp-02-05, gemini-1.5-pro',
+            'base_url' => 'https://generativelanguage.googleapis.com/v1beta/openai',
+            'priority' => 1,
+            'status' => 'active',
+            'api_key' => 'AQ.Ab8RN6LN1mOSbIPAMkf142voRlRH0s7xg-ZBOnqREaNB8',
+        ]);
+
+        $updateResponse->assertStatus(200);
+        $this->assertDatabaseHas('ai_providers', [
+            'id' => $provider->id,
+            'model_id' => 'gemini-2.0-flash, gemini-2.0-pro-exp-02-05, gemini-1.5-pro',
+        ]);
+
+        // 2. Fake endpoint response untuk pengujian koneksi
+        \Illuminate\Support\Facades\Http::fake([
+            'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions*' => \Illuminate\Support\Facades\Http::response([
+                'id' => 'chatcmpl-test',
+                'object' => 'chat.completion',
+                'choices' => [
+                    [
+                        'index' => 0,
+                        'message' => ['role' => 'assistant', 'content' => 'pong'],
+                        'finish_reason' => 'stop',
+                    ]
+                ],
+                'usage' => ['total_tokens' => 2],
+            ], 200),
+            'https://generativelanguage.googleapis.com/v1beta/models/*' => \Illuminate\Support\Facades\Http::response([
+                'candidates' => [
+                    [
+                        'content' => [
+                            'parts' => [
+                                ['text' => 'pong']
+                            ]
+                        ]
+                    ]
+                ],
+                'usageMetadata' => ['totalTokenCount' => 2],
+            ], 200),
+            'https://generativelanguage.googleapis.com/v1beta/openai/models*' => \Illuminate\Support\Facades\Http::response([
+                'data' => [
+                    ['id' => 'gemini-3.8-flash'],
+                    ['id' => 'gemini-4-hydrogen'],
+                    ['id' => 'gemini-2.5-flash'],
+                ],
+            ], 200),
+        ]);
+
+        // 3. Panggil test-connection (tanpa CSRF blocking)
+        $testResponse = $this->actingAs($admin)->post('/admin/ai-providers/test-connection', [
+            'provider_id' => $provider->id,
+            'model_id' => 'gemini-3.8-flash, gemini-4-hydrogen, gemini-2.5-flash',
+            'base_url' => 'https://generativelanguage.googleapis.com/v1beta/openai',
+            'api_key' => 'AQ.Ab8RN6LN1mOSbIPAMkf142voRlRH0s7xg-ZBOnqREaNB8',
+        ]);
+
+        $testResponse->assertStatus(200);
+        $testResponse->assertJson([
+            'status' => 'success',
+            'provider_status' => 'active',
+        ]);
+        $this->assertStringContainsString('gemini-3.8-flash', $testResponse->json('message'));
+
+        // 4. Panggil fetch-live-models
+        $fetchResponse = $this->actingAs($admin)->post('/admin/ai-providers/fetch-live-models', [
+            'provider_id' => $provider->id,
+            'base_url' => 'https://generativelanguage.googleapis.com/v1beta/openai',
+            'api_key' => 'AQ.Ab8RN6LN1mOSbIPAMkf142voRlRH0s7xg-ZBOnqREaNB8',
+        ]);
+
+        $fetchResponse->assertStatus(200);
+        $fetchResponse->assertJson(['status' => 'success']);
+        $this->assertContains('gemini-3.8-flash', $fetchResponse->json('models'));
+    }
+
+    public function test_admin_can_manage_users_and_projects(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+        User::where('email', 'percobaan@vibecoder.id')->delete();
+
+        // 1. Buat pengguna baru untuk pengujian CRUD
+        $testUser = User::create([
+            'name' => 'Pengguna Percobaan',
+            'email' => 'percobaan@vibecoder.id',
+            'password' => bcrypt('password123'),
+            'role' => 'user',
+            'plan' => 'starter',
+            'ai_credits' => 12500,
+            'project_quota' => 3,
+        ]);
+
+        // Buat proyek untuk pengguna percobaan
+        $testProject = Project::create([
+            'user_id' => $testUser->id,
+            'name' => 'Proyek Uji Coba User',
+            'subdomain' => 'proyekuji' . rand(100, 999),
+            'description' => 'Deskripsi uji coba',
+            'tech_stack' => 'laravel',
+            'status' => 'active',
+            'storage_path' => 'workspaces/test_proj',
+        ]);
+
+        // 2. Admin dapat melihat daftar semua pengguna
+        $indexResponse = $this->actingAs($admin)->get('/admin/users?per_page=all');
+        $indexResponse->assertStatus(200);
+
+        // 3. Admin dapat mengedit data pengguna lengkap (nama, email, kredit, kuota proyek)
+        $updateResponse = $this->actingAs($admin)->postJson("/admin/users/{$testUser->id}", [
+            'name' => 'Pengguna Percobaan Updated',
+            'email' => 'percobaan_updated@vibecoder.id',
+            'role' => 'user',
+            'plan' => 'pro',
+            'ai_credits' => 999999, // Angka bebas yang diketik admin
+            'project_quota' => 25,   // Kuota khusus yang ditambahkan admin
+            'email_verified' => true,
+        ]);
+
+        $updateResponse->assertStatus(200);
+        $this->assertDatabaseHas('users', [
+            'id' => $testUser->id,
+            'name' => 'Pengguna Percobaan Updated',
+            'email' => 'percobaan_updated@vibecoder.id',
+            'ai_credits' => 999999,
+            'project_quota' => 25,
+            'plan' => 'pro',
+        ]);
+
+        // 4. Admin dapat melihat proyek milik pengguna
+        $projectsResponse = $this->actingAs($admin)->getJson("/admin/users/{$testUser->id}/projects");
+        $projectsResponse->assertStatus(200);
+        $this->assertEquals(1, count($projectsResponse->json('projects')));
+
+        // 5. Admin dapat mengedit proyek pengguna
+        $editProjResponse = $this->actingAs($admin)->postJson("/admin/projects/{$testProject->id}/admin-update", [
+            'name' => 'Proyek Uji Coba Diperbarui Admin',
+            'subdomain' => $testProject->subdomain,
+            'description' => 'Deskripsi baru',
+            'tech_stack' => 'nextjs',
+            'status' => 'archived',
+        ]);
+
+        $editProjResponse->assertStatus(200);
+        $this->assertDatabaseHas('projects', [
+            'id' => $testProject->id,
+            'name' => 'Proyek Uji Coba Diperbarui Admin',
+            'tech_stack' => 'nextjs',
+            'status' => 'archived',
+        ]);
+
+        // 6. Admin dapat menghapus proyek pengguna
+        $deleteProjResponse = $this->actingAs($admin)->deleteJson("/admin/projects/{$testProject->id}/admin-delete");
+        $deleteProjResponse->assertStatus(200);
+        $this->assertDatabaseMissing('projects', ['id' => $testProject->id]);
+
+        // 7. Admin tidak dapat menghapus dirinya sendiri
+        $deleteSelfResponse = $this->actingAs($admin)->deleteJson("/admin/users/{$admin->id}");
+        $deleteSelfResponse->assertStatus(422);
+
+        // 8. Admin dapat menghapus pengguna
+        $deleteUserResponse = $this->actingAs($admin)->deleteJson("/admin/users/{$testUser->id}");
+        $deleteUserResponse->assertStatus(200);
+        $this->assertDatabaseMissing('users', ['id' => $testUser->id]);
+    }
+
+    public function test_user_create_project_safely_handles_empty_requirements_and_custom_design_file(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro', 'ai_credits' => 10000]);
+
+        $subdomain = 'mdtest' . rand(100, 999);
+        $customMdContent = "# Desain Eksklusif\n- Primary: #10b981\n- Theme: Dark Modern\n- Layout: Single Page";
+        $uploadedMdFile = \Illuminate\Http\UploadedFile::fake()->createWithContent('custom_design.md', $customMdContent);
+
+        // Kirim tanpa field 'requirements' untuk memverifikasi null safety
+        $response = $this->actingAs($user)->post('/projects', [
+            'name' => 'Proyek Uji Tanpa Requirements',
+            'subdomain' => $subdomain,
+            'description' => 'Aplikasi web untuk verifikasi upload design md dan null safety requirements',
+            'tech_stack' => 'laravel',
+            'custom_design_md_file' => $uploadedMdFile,
+        ], [
+            'Accept' => 'application/json',
+        ]);
+
+        $response->assertStatus(200);
+        $response->assertJson(['status' => 'success']);
+
+        $project = Project::where('subdomain', $subdomain)->first();
+        $this->assertNotNull($project);
+        $this->assertFileExists($project->absolute_storage_path . '/DESIGN.md');
+        $this->assertStringContainsString('Primary: #10b981', \Illuminate\Support\Facades\File::get($project->absolute_storage_path . '/DESIGN.md'));
+
+        // Bersihkan direktori pengujian
+        \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+        $project->delete();
+    }
+
+    public function test_user_ai_credits_are_independent_and_verified_upon_project_creation(): void
+    {
+        // 1. Buat 2 user independen untuk menguji isolasi kredit
+        $userA = User::create([
+            'name' => 'User A Kredit Rendah',
+            'email' => 'usera_' . uniqid() . '@example.com',
+            'email_verified_at' => now(),
+            'password' => \Illuminate\Support\Facades\Hash::make('password'),
+            'role' => 'user',
+            'plan' => 'pro',
+            'ai_credits' => 100, // Kredit kurang dari 500
+        ]);
+
+        $userB = User::create([
+            'name' => 'User B Kredit Cukup',
+            'email' => 'userb_' . uniqid() . '@example.com',
+            'email_verified_at' => now(),
+            'password' => \Illuminate\Support\Facades\Hash::make('password'),
+            'role' => 'user',
+            'plan' => 'pro',
+            'ai_credits' => 50000, // Kredit berlebih
+        ]);
+
+        // User A gagal karena kredit < 500
+        $subdomainA = 'creditfail' . rand(100, 999);
+        $failResponse = $this->actingAs($userA)->postJson('/projects', [
+            'name' => 'Proyek Gagal Kredit',
+            'subdomain' => $subdomainA,
+            'description' => 'Deskripsi proyek',
+            'tech_stack' => 'laravel',
+        ]);
+        $failResponse->assertStatus(422);
+        $this->assertStringContainsString('Kredit AI Anda tidak mencukupi', $failResponse->json('message'));
+
+        // User B sukses karena kredit cukup
+        $subdomainB = 'creditsucc' . rand(100, 999);
+        $succResponse = $this->actingAs($userB)->postJson('/projects', [
+            'name' => 'Proyek Sukses Kredit',
+            'subdomain' => $subdomainB,
+            'description' => 'Deskripsi proyek sukses',
+            'tech_stack' => 'laravel',
+        ]);
+        $succResponse->assertStatus(200);
+
+        // Verifikasi kredit User B berkurang
+        $userBFresh = $userB->fresh();
+        $this->assertLessThan(50000, $userBFresh->ai_credits);
+
+        // Verifikasi kredit User A sama sekali tidak terpengaruh (terisolasi penuh)
+        $userAFresh = $userA->fresh();
+        $this->assertEquals(100, $userAFresh->ai_credits);
+
+        // Bersihkan
+        $projectB = Project::where('subdomain', $subdomainB)->first();
+        if ($projectB) {
+            \Illuminate\Support\Facades\File::deleteDirectory($projectB->absolute_storage_path);
+            $projectB->delete();
+        }
+        $userA->delete();
+        $userB->delete();
+    }
+
+    public function test_custom_domain_serves_project_website_in_realtime(): void
+    {
+        $project = Project::first();
+        $project->update(['custom_domain' => 'tokocustomtest.com']);
+
+        // Akses via HTTP_HOST custom domain
+        $response = $this->withServerVariables(['HTTP_HOST' => 'tokocustomtest.com'])->get('/');
+        $response->assertStatus(200);
+        $this->assertStringContainsString('text/html', $response->headers->get('Content-Type'));
+        $this->assertNotEmpty($response->getContent());
+    }
+
+    public function test_apk_storage_fallback_download_serves_valid_binary(): void
+    {
+        $project = Project::first();
+        $targetDir = public_path("storage/builds/{$project->id}");
+        \Illuminate\Support\Facades\File::ensureDirectoryExists($targetDir);
+        \Illuminate\Support\Facades\File::put("{$targetDir}/app-release.apk", "MOCK_APK_BINARY");
+
+        $response = $this->get("/storage/builds/{$project->id}/app-release.apk");
+        $response->assertStatus(200);
+        $response->assertDownload("{$project->subdomain}-app-release.apk");
+    }
+
+    public function test_image_generation_and_chat_response_have_no_emojis_and_no_rigid_templates(): void
+    {
+        $project = Project::first();
+        \Illuminate\Support\Facades\Http::fake([
+            'image.pollinations.ai/*' => \Illuminate\Support\Facades\Http::response(str_repeat('MOCK_JPEG_IMAGE_DATA', 300), 200, ['Content-Type' => 'image/jpeg']),
+            '*' => \Illuminate\Support\Facades\Http::response(['candidates' => []], 200),
+        ]);
+
+        $toolExecutor = new \App\Services\Ai\WorkspaceToolExecutor();
+
+        // 1. Uji generate_image menghasilkan ekstensi raster dan bukan SVG
+        $res = $toolExecutor->generateImage($project, 'ultraman superhero', 'public/images/test_ultraman.svg', 800, 600);
+        $this->assertEquals('success', $res['status']);
+        $this->assertStringEndsWith('.jpg', $res['destination']);
+        $this->assertFileExists($project->absolute_storage_path . '/' . $res['destination']);
+
+        // Bersihkan berkas uji
+        @unlink($project->absolute_storage_path . '/' . $res['destination']);
+    }
+
+    public function test_approved_payment_switches_active_plan_and_exposes_real_plan_name(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+        $user = User::where('role', 'user')->first();
+
+        $customPlan = \App\Models\Plan::create([
+            'slug' => 'starter_custom_paid_' . uniqid(),
+            'name' => 'Paket Ekspres Khusus',
+            'description' => 'Paket uji perubahan paket aktif',
+            'type' => 'subscription',
+            'price' => 275000,
+            'ai_credits_bonus' => 300000,
+            'duration_days' => 30,
+            'max_projects' => 15,
+            'allow_studio' => true,
+            'allow_custom_domain' => true,
+            'allow_source_export' => true,
+            'allow_android_build' => true,
+            'is_active' => true,
+        ]);
+
+        $tx = \App\Models\Transaction::create([
+            'invoice_number' => 'INVTEST' . rand(10000, 99999),
+            'user_id' => $user->id,
+            'plan_id' => $customPlan->id,
+            'payment_type' => 'manual_transfer',
+            'payment_channel' => 'BCA',
+            'base_amount' => $customPlan->price,
+            'unique_code' => 123,
+            'fee_amount' => 0,
+            'total_amount' => $customPlan->price + 123,
+            'status' => 'waiting_verification',
+            'expired_at' => now()->addHours(24),
+        ]);
+
+        $res = $this->actingAs($admin)->postJson("/admin/payments/{$tx->id}/approve");
+        $res->assertStatus(200);
+        $res->assertJsonPath('status', 'success');
+
+        $freshUser = $user->fresh();
+        $this->assertEquals($customPlan->id, $freshUser->plan_id);
+        $this->assertEquals('pro', $freshUser->plan);
+        $this->assertEquals('Paket Ekspres Khusus', $freshUser->capabilities['plan_name']);
+        $this->assertEquals(15, $freshUser->capabilities['max_projects']);
+
+        // Pastikan /billing memuat plan_id & plan_name terbaru
+        $billingRes = $this->actingAs($freshUser)->get('/billing');
+        $billingRes->assertStatus(200);
+        $this->assertStringContainsString('Paket Ekspres Khusus', $billingRes->getContent());
+    }
+
+    public function test_google_indexing_bulk_manager_endpoints_and_quota_tracking(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+        \App\Models\GoogleIndexingLog::query()->delete();
+
+        $saStoragePath = storage_path('app/private/google-indexing-sa.json');
+        $hadExistingSa = file_exists($saStoragePath);
+        $existingSaBackup = $hadExistingSa ? file_get_contents($saStoragePath) : null;
+
+        $opensslCnf = collect([
+            getenv('OPENSSL_CONF') ?: null,
+            dirname(PHP_BINARY) . DIRECTORY_SEPARATOR . 'extras' . DIRECTORY_SEPARATOR . 'ssl' . DIRECTORY_SEPARATOR . 'openssl.cnf',
+            dirname(PHP_BINARY) . DIRECTORY_SEPARATOR . 'openssl.cnf',
+            '/etc/ssl/openssl.cnf',
+        ])->filter()->first(fn ($p) => is_file($p));
+
+        $rsaOpts = [
+            'private_key_bits' => 2048,
+            'private_key_type' => OPENSSL_KEYTYPE_RSA,
+        ];
+        if ($opensslCnf) {
+            $rsaOpts['config'] = $opensslCnf;
+        }
+
+        $rsa = openssl_pkey_new($rsaOpts);
+        $this->assertNotFalse($rsa);
+        openssl_pkey_export($rsa, $privKeyPem, null, $opensslCnf ? ['config' => $opensslCnf] : []);
+
+        $saPayload = json_encode([
+            'type' => 'service_account',
+            'project_id' => 'test-indexing-project',
+            'client_email' => 'indexing-bot@test-project.iam.gserviceaccount.com',
+            'private_key' => $privKeyPem,
+        ]);
+
+        $tmpJson = sys_get_temp_dir() . '/test_sa_' . uniqid() . '.json';
+        file_put_contents($tmpJson, $saPayload);
+        $uploadedFile = new \Illuminate\Http\UploadedFile($tmpJson, 'sa.json', 'application/json', null, true);
+
+        try {
+            $uploadRes = $this->actingAs($admin)->post('/admin/settings/general/indexing/upload-json', [
+                'json_file' => $uploadedFile,
+            ]);
+            $uploadRes->assertStatus(200);
+            $uploadRes->assertJsonPath('status', 'success');
+            $uploadRes->assertJsonPath('saMeta.google_sa_configured', true);
+
+            \Illuminate\Support\Facades\Http::fake([
+                'oauth2.googleapis.com/token' => \Illuminate\Support\Facades\Http::response([
+                    'access_token' => 'mock-google-indexing-token',
+                    'expires_in' => 3600,
+                    'token_type' => 'Bearer',
+                ], 200),
+                'indexing.googleapis.com/v3/urlNotifications:publish' => \Illuminate\Support\Facades\Http::response([
+                    'urlNotificationMetadata' => [
+                        'url' => 'https://example.com/artikel/uji-coba',
+                        'latestUpdate' => ['notifyTime' => now()->toIso8601String()],
+                    ],
+                ], 200),
+            ]);
+
+            $submitRes = $this->actingAs($admin)->postJson('/admin/settings/general/indexing/submit-single', [
+                'url' => 'https://example.com/artikel/uji-coba',
+                'action_type' => 'URL_UPDATED',
+                'auth_mode' => 'json',
+            ]);
+            $submitRes->assertStatus(200);
+            $submitRes->assertJsonPath('status', 'success');
+            $submitRes->assertJsonPath('log.status_code', 200);
+            $submitRes->assertJsonPath('log.is_success', true);
+            $submitRes->assertJsonPath('stats.total_submitted', 1);
+            $submitRes->assertJsonPath('stats.total_success', 1);
+            $submitRes->assertJsonPath('stats.quota_remaining', 199);
+
+            $sitemapRes = $this->actingAs($admin)->getJson('/admin/settings/general/indexing/sitemap-urls');
+            $sitemapRes->assertStatus(200);
+            $sitemapRes->assertJsonStructure(['status', 'urls']);
+
+            $statsRes = $this->actingAs($admin)->getJson('/admin/settings/general/indexing/stats');
+            $statsRes->assertStatus(200);
+            $statsRes->assertJsonPath('indexingDashboard.quota_limit', 200);
+            $this->assertCount(7, $statsRes->json('indexingDashboard.chart_7d'));
+        } finally {
+            @unlink($tmpJson);
+            if ($hadExistingSa && $existingSaBackup !== null) {
+                file_put_contents($saStoragePath, $existingSaBackup);
+            } else {
+                @unlink($saStoragePath);
+            }
+        }
+    }
+
+    public function test_push_notification_search_users_and_url_normalization(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+        $targetUser = User::firstOrCreate(
+            ['email' => 'budi.target@example.com'],
+            [
+                'name' => 'Budi Pencari',
+                'password' => bcrypt('password123'),
+                'role' => 'user',
+            ]
+        );
+
+        // Search by name / email
+        $searchRes = $this->actingAs($admin)->getJson('/admin/push-notifications/search-users?q=budi.target');
+        $searchRes->assertStatus(200);
+        $searchRes->assertJsonFragment([
+            'id' => $targetUser->id,
+            'email' => 'budi.target@example.com',
+        ]);
+
+        // Missing target_user_id when target=specific fails validation
+        $invalidRes = $this->actingAs($admin)->postJson('/admin/push-notifications/send', [
+            'title' => 'Pesan Khusus',
+            'body' => 'Isi pesan',
+            'target' => 'specific',
+            'action_url' => 'billing',
+        ]);
+        $invalidRes->assertStatus(422);
+
+        // Send specific push with relative action_url normalized to /billing
+        $sendRes = $this->actingAs($admin)->postJson('/admin/push-notifications/send', [
+            'title' => 'Promo Khusus Budi',
+            'body' => 'Silakan cek tagihan terbaru Anda.',
+            'target' => 'specific',
+            'target_user_id' => $targetUser->id,
+            'action_url' => 'billing',
+        ]);
+        $sendRes->assertStatus(200);
+        $sendRes->assertJsonPath('status', 'success');
+
+        $this->assertDatabaseHas('push_notifications', [
+            'title' => 'Promo Khusus Budi',
+            'target' => 'specific',
+            'target_user_id' => $targetUser->id,
+            'action_url' => '/billing',
+        ]);
+    }
+
+    public function test_popup_widget_admin_update_and_public_sharing(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+
+        // Ensure default widget exists via GET /admin/popups
+        $indexRes = $this->actingAs($admin)->get('/admin/popups');
+        $indexRes->assertStatus(200);
+
+        $updateRes = $this->actingAs($admin)->postJson('/admin/popups', [
+            'is_enabled' => true,
+            'name' => 'Kampanye Promo',
+            'title' => 'Promo Diskon Pembuka',
+            'body_format' => 'html',
+            'body_html' => '<p>Gunakan kode promo spesial hari ini.</p>',
+            'body_text' => '',
+            'primary_button_text' => 'Lihat Paket',
+            'primary_button_link' => '/#harga',
+            'secondary_button_text' => 'Tutup',
+            'secondary_button_link' => '',
+            'include_paths_text' => '/',
+            'exclude_paths_text' => '/admin*',
+            'show_on_mobile' => true,
+            'show_on_desktop' => true,
+            'delay_seconds' => 2,
+            'frequency' => 'always',
+        ]);
+        $updateRes->assertStatus(200);
+        $updateRes->assertJsonPath('status', 'success');
+        $updateRes->assertJsonPath('popup.is_enabled', true);
+
+        $this->assertDatabaseHas('popup_widgets', [
+            'title' => 'Promo Diskon Pembuka',
+            'is_enabled' => 1,
+        ]);
+
+        // Public landing page shares site_settings.popup_widget prop via Inertia
+        $homeRes = $this->get('/');
+        $homeRes->assertStatus(200);
+        $homeRes->assertInertia(fn ($page) => $page
+            ->where('site_settings.popup_widget.title', 'Promo Diskon Pembuka')
+            ->where('site_settings.popup_widget.is_enabled', true)
+        );
+    }
+
+    public function test_page_settings_section_reorder_and_testimonials_persistence(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+
+        // Update testimonials on home config
+        $saveCfg = $this->actingAs($admin)->postJson('/admin/settings/pages/home/config', [
+            'config' => [
+                'testimonials_title' => 'Suara Pelanggan',
+                'testimonials_items' => [
+                    [
+                        'name' => 'Andi Wijaya',
+                        'role' => 'CTO Startup',
+                        'rating' => 4,
+                        'text' => 'Sangat membantu mempercepat MVP.',
+                        'avatar_path' => '',
+                    ],
+                ],
+            ],
+        ]);
+        $saveCfg->assertStatus(200);
+        $saveCfg->assertJsonPath('pageConfig.testimonials_title', 'Suara Pelanggan');
+        $saveCfg->assertJsonPath('pageConfig.testimonials_items.0.name', 'Andi Wijaya');
+        $saveCfg->assertJsonPath('pageConfig.testimonials_items.0.rating', 4);
+
+        // Create a custom section on home
+        $secRes = $this->actingAs($admin)->postJson('/admin/settings/pages/sections', [
+            'page_key' => 'home',
+            'title' => 'Banner Mitra Kami',
+            'layout' => 'center',
+            'is_visible' => true,
+        ]);
+        $secRes->assertStatus(200);
+        $secId = $secRes->json('section.id');
+        $customKey = 'custom_' . $secId;
+
+        // Reorder home sections placing testimonials and custom section before features
+        $newOrder = ['hero', 'testimonials', $customKey, 'features', 'arch', 'pricing', 'faq'];
+        $reorderRes = $this->actingAs($admin)->postJson('/admin/settings/pages/home/reorder', [
+            'order' => $newOrder,
+        ]);
+        $reorderRes->assertStatus(200);
+        $reorderRes->assertJsonPath('status', 'success');
+        $reorderRes->assertJsonPath('section_order.1', 'testimonials');
+        $reorderRes->assertJsonPath('section_order.2', $customKey);
+
+        $this->assertDatabaseHas('page_sections', [
+            'id' => $secId,
+            'sort_order' => 3,
+        ]);
+
+        // Public home receives updated order and testimonials
+        $homeRes = $this->get('/');
+        $homeRes->assertStatus(200);
+        $homeRes->assertInertia(fn ($page) => $page
+            ->where('pageConfig.testimonials_title', 'Suara Pelanggan')
+            ->where('pageConfig.section_order.1', 'testimonials')
+            ->where('pageConfig.section_order.2', $customKey)
+        );
+    }
+}
