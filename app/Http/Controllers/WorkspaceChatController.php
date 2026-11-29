@@ -177,19 +177,19 @@ class WorkspaceChatController extends Controller
         try {
             $aiResponse = $aiRouter->chatWithFailover($history, $tools, $systemPrompt, $attachments);
         } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::error('Workspace chat AI failed', [
+                'project_id' => $project->id,
+                'subdomain' => $project->subdomain,
+                'error' => $e->getMessage(),
+            ]);
+
             // Hapus pesan user yang gagal agar tidak mengotori konteks riwayat saat user mencoba ulang
             $userMessage->delete();
 
-            $errMsg = $e->getMessage() ?: 'Model AI gagal merespons. Silakan coba kembali.';
-            $lower = strtolower($errMsg);
-            $statusCode = (str_contains($lower, 'kuota') || str_contains($lower, 'kunci api') || str_contains($lower, 'nonaktif') || str_contains($lower, 'tidak dikenali'))
-                ? 422
-                : 503;
-
             return response()->json([
                 'status' => 'error',
-                'message' => $errMsg,
-            ], $statusCode);
+                'message' => 'Layanan AI sedang sibuk atau mengalami gangguan sementara saat ini. Silakan coba kirim ulang beberapa saat lagi.',
+            ], 422);
         }
 
         $tokensUsed = $aiResponse['usage']['total_tokens'] ?? 1000;
@@ -457,17 +457,24 @@ class WorkspaceChatController extends Controller
             if (!empty($writtenFiles)) {
                 $replyContent = 'Berkas berikut telah diperbarui langsung oleh AI: ' . implode(', ', array_unique($writtenFiles)) . '.';
                 if ($continuationError) {
-                    $replyContent .= "\n\nCatatan: Putaran lanjutan AI terhenti karena kendala model (" . $continuationError . ").";
+                    \Illuminate\Support\Facades\Log::warning('Workspace chat continuation interrupted after file writes', [
+                        'project_id' => $project->id,
+                        'error' => $continuationError,
+                    ]);
                 }
             } elseif ($continuationError) {
+                \Illuminate\Support\Facades\Log::warning('Workspace chat continuation failed', [
+                    'project_id' => $project->id,
+                    'error' => $continuationError,
+                ]);
                 return response()->json([
                     'status' => 'error',
-                    'message' => $continuationError,
+                    'message' => 'Layanan AI sedang sibuk atau mengalami gangguan sementara saat ini. Silakan coba kirim ulang beberapa saat lagi.',
                 ], 503);
             } else {
                 return response()->json([
                     'status' => 'error',
-                    'message' => 'Model AI mengembalikan respons kosong tanpa perubahan berkas atau penjelasan. Kemungkinan model sedang sibuk. Silakan coba kembali.',
+                    'message' => 'Layanan AI sedang sibuk dan tidak mengembalikan perubahan berkas. Silakan coba kirim ulang beberapa saat lagi.',
                 ], 503);
             }
         }

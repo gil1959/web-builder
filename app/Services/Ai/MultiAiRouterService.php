@@ -4,33 +4,27 @@ namespace App\Services\Ai;
 
 use App\Models\AiProvider;
 use Illuminate\Http\Client\Response;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Exception;
 
 class MultiAiRouterService
 {
-    public function chatWithFailover(array $messages, array $tools = [], string $systemPrompt = '', array $attachments = []): array
-    {
+    public function chatWithFailover(
+        array $messages,
+        array $tools = [],
+        string $systemPrompt = '',
+        array $attachments = [],
+        array $excludedModels = []
+    ): array {
         @set_time_limit(0);
         @ini_set('max_execution_time', '0');
 
-        $providers = AiProvider::where(function ($q) {
-                $q->where('status', 'active')
-                  ->orWhere(function ($q2) {
-                      $q2->where('status', 'rate_limited')
-                         ->where(function ($q3) {
-                             $q3->whereNull('cooldown_until')
-                                ->orWhere('cooldown_until', '<=', now());
-                         });
-                  });
-            })
-            ->whereNotNull('api_key')
-            ->where('api_key', '!=', '')
-            ->orderBy('priority', 'asc')
-            ->get();
+        $providers = $this->getOrderedCandidateProviders();
 
         if ($providers->isEmpty()) {
-            throw new Exception('Seluruh provider AI sedang nonaktif, kunci API belum diisi, atau saldo API habis di panel admin.');
+            throw new Exception('Layanan AI sedang tidak tersedia untuk sementara waktu. Silakan coba kembali beberapa saat lagi.');
         }
 
         $formattedMessages = [];
@@ -66,8 +60,13 @@ class MultiAiRouterService
                 $isGemini = str_contains(strtolower((string) $provider->base_url), 'generativelanguage.googleapis.com');
                 $lastResponse = null;
                 $lastException = null;
+                $handledFailure = false;
 
                 foreach ($models as $currentModel) {
+                    if ($this->isModelExcluded($provider->id, $currentModel, $excludedModels)) {
+                        continue;
+                    }
+
                     try {
                         // 1. Google Gemini Native API
                         if ($isGemini) {
@@ -90,8 +89,12 @@ class MultiAiRouterService
                             if ($lastResponse) {
                                 $errInfo = $this->extractHttpErrorInfo($provider->name, $currentModel, $lastResponse);
                                 $attemptErrors[] = $errInfo;
-                                // Hanya coba endpoint OpenAI-compatible Gemini jika error 404/network, jangan ulangi bila auth/quota/503 jelas
-                                if (in_array($errInfo['status'], [400, 401, 402, 403, 429, 503], true)) {
+                                if ($this->isAccountLevelFailure($lastResponse->status(), $lastResponse->body())) {
+                                    $this->handleProviderFailure($provider, $lastResponse->status(), $lastResponse->body());
+                                    $handledFailure = true;
+                                    break;
+                                }
+                                if (in_array($errInfo['status'], [400, 404, 429, 503], true)) {
                                     continue;
                                 }
                             } elseif ($lastException) {
@@ -119,6 +122,11 @@ class MultiAiRouterService
                             $lastResponse = $respResult['response'] ?? null;
                             if ($lastResponse) {
                                 $attemptErrors[] = $this->extractHttpErrorInfo($provider->name, $currentModel, $lastResponse);
+                                if ($this->isAccountLevelFailure($lastResponse->status(), $lastResponse->body())) {
+                                    $this->handleProviderFailure($provider, $lastResponse->status(), $lastResponse->body());
+                                    $handledFailure = true;
+                                    break;
+                                }
                             }
                             continue;
                         }
@@ -159,6 +167,11 @@ class MultiAiRouterService
                             }
                             $lastResponse = $respResult['response'] ?? $response;
                             $attemptErrors[] = $this->extractHttpErrorInfo($provider->name, $currentModel, $lastResponse);
+                            if ($this->isAccountLevelFailure($lastResponse->status(), $lastResponse->body())) {
+                                $this->handleProviderFailure($provider, $lastResponse->status(), $lastResponse->body());
+                                $handledFailure = true;
+                                break;
+                            }
                             continue;
                         }
 
@@ -174,6 +187,7 @@ class MultiAiRouterService
                             ]);
 
                             return [
+                                'provider_id'   => $provider->id,
                                 'provider_used' => $provider->name,
                                 'model_used'    => $currentModel,
                                 'message'       => $data['choices'][0]['message'],
@@ -184,6 +198,11 @@ class MultiAiRouterService
 
                         $lastResponse = $response;
                         $attemptErrors[] = $this->extractHttpErrorInfo($provider->name, $currentModel, $response);
+                        if ($this->isAccountLevelFailure($response->status(), $response->body())) {
+                            $this->handleProviderFailure($provider, $response->status(), $response->body());
+                            $handledFailure = true;
+                            break;
+                        }
                     } catch (\Throwable $modelException) {
                         $lastException = $modelException;
                         $attemptErrors[] = $this->extractExceptionErrorInfo($provider->name, $currentModel, $modelException);
@@ -191,9 +210,9 @@ class MultiAiRouterService
                     }
                 }
 
-                if ($lastResponse) {
+                if (!$handledFailure && $lastResponse) {
                     $this->handleProviderFailure($provider, $lastResponse->status(), $lastResponse->body());
-                } elseif ($lastException) {
+                } elseif (!$handledFailure && $lastException) {
                     $provider->update([
                         'status' => 'active',
                         'last_checked_at' => now(),
@@ -227,23 +246,10 @@ class MultiAiRouterService
         @set_time_limit(0);
         @ini_set('max_execution_time', '0');
 
-        $providers = AiProvider::where(function ($q) {
-                $q->where('status', 'active')
-                  ->orWhere(function ($q2) {
-                      $q2->where('status', 'rate_limited')
-                         ->where(function ($q3) {
-                             $q3->whereNull('cooldown_until')
-                                ->orWhere('cooldown_until', '<=', now());
-                         });
-                  });
-            })
-            ->whereNotNull('api_key')
-            ->where('api_key', '!=', '')
-            ->orderBy('priority', 'asc')
-            ->get();
+        $providers = $this->getOrderedCandidateProviders();
 
         if ($providers->isEmpty()) {
-            throw new Exception('Seluruh provider AI sedang nonaktif atau belum memiliki API Key.');
+            throw new Exception('Layanan AI sedang tidak tersedia untuk sementara waktu. Silakan coba kembali beberapa saat lagi.');
         }
 
         $attemptErrors = [];
@@ -358,7 +364,11 @@ class MultiAiRouterService
                             } else {
                                 $errInfo = $this->extractHttpErrorInfo($provider->name, $currentModel, $response);
                                 $attemptErrors[] = $errInfo;
-                                if (in_array($errInfo['status'], [400, 401, 402, 403, 429, 503], true)) {
+                                if ($this->isAccountLevelFailure($response->status(), $response->body())) {
+                                    $this->handleProviderFailure($provider, $response->status(), $response->body());
+                                    break;
+                                }
+                                if (in_array($errInfo['status'], [400, 404, 429, 503], true)) {
                                     continue;
                                 }
                             }
@@ -396,6 +406,10 @@ class MultiAiRouterService
                             }
                             if (!empty($respResult['response'])) {
                                 $attemptErrors[] = $this->extractHttpErrorInfo($provider->name, $currentModel, $respResult['response']);
+                                if ($this->isAccountLevelFailure($respResult['response']->status(), $respResult['response']->body())) {
+                                    $this->handleProviderFailure($provider, $respResult['response']->status(), $respResult['response']->body());
+                                    break;
+                                }
                             }
                             continue;
                         }
@@ -450,6 +464,10 @@ class MultiAiRouterService
                             }
                         } else {
                             $attemptErrors[] = $this->extractHttpErrorInfo($provider->name, $currentModel, $response);
+                            if ($this->isAccountLevelFailure($response->status(), $response->body())) {
+                                $this->handleProviderFailure($provider, $response->status(), $response->body());
+                                break;
+                            }
                         }
                     } catch (\Throwable $e) {
                         $attemptErrors[] = $this->extractExceptionErrorInfo($provider->name, $currentModel, $e);
@@ -603,6 +621,7 @@ class MultiAiRouterService
         }
 
         return [
+            'provider_id'   => $provider->id,
             'provider_used' => $provider->name,
             'model_used'    => $currentModel,
             'message'       => $msgPayload,
@@ -761,6 +780,7 @@ class MultiAiRouterService
         return [
             'ok' => true,
             'result' => [
+                'provider_id'   => $provider->id,
                 'provider_used' => $provider->name,
                 'model_used'    => $model,
                 'message'       => $msgPayload,
@@ -796,44 +816,72 @@ class MultiAiRouterService
 
     private function formatExhaustedErrorMessage(array $attemptErrors): string
     {
+        if (!empty($attemptErrors)) {
+            Log::warning('MultiAiRouterService: seluruh provider/model gagal merespons.', [
+                'attempts' => $attemptErrors,
+            ]);
+        }
+
         if (empty($attemptErrors)) {
-            return 'Seluruh provider dan model AI tidak merespons. Silakan periksa konfigurasi AI Provider di panel admin.';
+            return 'Layanan AI sedang tidak tersedia untuk sementara waktu. Silakan coba kembali beberapa saat lagi.';
         }
 
-        $statuses = array_column($attemptErrors, 'status');
-        $combined = strtolower(implode(' | ', array_column($attemptErrors, 'message')));
+        return 'Layanan AI sedang sibuk atau mengalami gangguan sementara saat ini. Silakan coba kembali beberapa saat lagi.';
+    }
 
-        $summaryParts = [];
-        foreach (array_slice($attemptErrors, 0, 3) as $err) {
-            $code = $err['status'] > 0 ? "HTTP {$err['status']}" : 'Koneksi/Timeout';
-            $detail = substr($err['message'], 0, 120);
-            $summaryParts[] = "{$err['provider']} ({$err['model']} - {$code}: {$detail})";
-        }
-        $detailText = implode('; ', $summaryParts);
+    private function getOrderedCandidateProviders(): Collection
+    {
+        $allWithKey = AiProvider::whereNotNull('api_key')
+            ->where('api_key', '!=', '')
+            ->orderBy('priority', 'asc')
+            ->get();
 
-        if (str_contains($combined, 'insufficient_quota') || str_contains($combined, 'billing') || in_array(402, $statuses, true)) {
-            return "Kuota atau saldo API model AI sudah habis (HTTP 429/402). Silakan hubungi administrator untuk mengisi ulang saldo API atau beralih ke model lain. Rincian: {$detailText}";
-        }
-        if (in_array(429, $statuses, true) || str_contains($combined, 'rate limit') || str_contains($combined, 'quota')) {
-            return "Batas permintaan (Rate Limit / Kuota) model AI sedang penuh (HTTP 429). Silakan tunggu beberapa saat lalu coba lagi. Rincian: {$detailText}";
-        }
-        if (in_array(503, $statuses, true) || str_contains($combined, 'high demand') || str_contains($combined, 'overloaded') || str_contains($combined, 'unavailable')) {
-            return "Model AI saat ini sedang sibuk atau antrean server penuh (HTTP 503). Silakan coba beberapa saat lagi. Rincian: {$detailText}";
-        }
-        if (str_contains($combined, 'timed out') || str_contains($combined, 'curl error 28') || str_contains($combined, 'timeout')) {
-            return "Waktu tunggu respons dari server model AI habis (timeout). Model AI sedang memproses antrean panjang atau koneksi menuju server AI melambat. Silakan coba lagi. Rincian: {$detailText}";
-        }
-        if (in_array(401, $statuses, true) || in_array(403, $statuses, true) || str_contains($combined, 'api key') || str_contains($combined, 'api_key_invalid')) {
-            return "Kunci API AI tidak valid atau ditolak oleh server penyedia (HTTP 401/403). Silakan periksa API Key di panel admin. Rincian: {$detailText}";
-        }
-        if (in_array(404, $statuses, true) || str_contains($combined, 'not found') || str_contains($combined, 'does not exist')) {
-            return "ID model AI tidak dikenali oleh penyedia (HTTP 404). Silakan periksa atau tarik daftar model live di panel admin. Rincian: {$detailText}";
-        }
-        if (str_contains($combined, 'curl error 6') || str_contains($combined, 'curl error 7') || str_contains($combined, 'could not resolve') || str_contains($combined, 'connection refused')) {
-            return "Koneksi server ke penyedia AI terputus. Silakan periksa koneksi jaringan lalu coba kembali. Rincian: {$detailText}";
-        }
+        $primary = $allWithKey->filter(function (AiProvider $p) {
+            if ($p->status === 'active') {
+                return true;
+            }
+            if ($p->status === 'rate_limited' && ($p->cooldown_until === null || $p->cooldown_until <= now())) {
+                return true;
+            }
+            return false;
+        });
 
-        return "Permintaan ke model AI gagal diproses: {$detailText}";
+        $fallback = $allWithKey->reject(function (AiProvider $p) use ($primary) {
+            if ($primary->contains('id', $p->id)) {
+                return true;
+            }
+            // Jangan ulangi provider yang baru saja kehabisan saldo dalam 5 menit terakhir
+            if ($p->status === 'exhausted' && $p->last_checked_at && $p->last_checked_at->gt(now()->subMinutes(5))) {
+                return true;
+            }
+            return false;
+        });
+
+        return $primary->concat($fallback)->values();
+    }
+
+    private function isModelExcluded(int $providerId, string $model, array $excludedModels): bool
+    {
+        if (empty($excludedModels)) {
+            return false;
+        }
+        return in_array("{$providerId}:{$model}", $excludedModels, true)
+            || in_array($model, $excludedModels, true);
+    }
+
+    private function isAccountLevelFailure(int $status, string $body): bool
+    {
+        if (in_array($status, [401, 402, 403], true)) {
+            return true;
+        }
+        $lower = strtolower($body);
+        return str_contains($lower, 'no credits remaining')
+            || str_contains($lower, 'add credits')
+            || str_contains($lower, 'insufficient_quota')
+            || str_contains($lower, 'exceeded your current quota')
+            || str_contains($lower, 'insufficient balance')
+            || str_contains($lower, 'api_key_invalid')
+            || str_contains($lower, 'invalid api key');
     }
 
     private function handleProviderFailure(AiProvider $provider, int $status, string $body): void
@@ -848,7 +896,14 @@ class MultiAiRouterService
             return;
         }
 
-        if ($status === 402 || str_contains($lower, 'insufficient_quota') || str_contains($lower, 'insufficient balance')) {
+        if (
+            $status === 402
+            || str_contains($lower, 'no credits remaining')
+            || str_contains($lower, 'add credits')
+            || str_contains($lower, 'exceeded your current quota')
+            || str_contains($lower, 'insufficient_quota')
+            || str_contains($lower, 'insufficient balance')
+        ) {
             $provider->update([
                 'status' => 'exhausted',
                 'last_error' => "Saldo atau kuota API telah habis: " . substr($body, 0, 200),

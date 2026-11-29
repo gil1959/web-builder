@@ -97,124 +97,153 @@ PHP;
             return false;
         };
 
-        $aiResponse = $this->aiRouter->chatWithFailover($messages, $tools, $systemPrompt);
-        $providerUsed = ($aiResponse['provider_used'] ?? 'AI Provider') . (!empty($aiResponse['model_used']) ? ' (' . $aiResponse['model_used'] . ')' : '');
-        $tokensDeducted += (int) ($aiResponse['usage']['total_tokens'] ?? 1500);
+        $excludedModels = [];
+        $maxModelFailovers = 3;
+        $lastProviderUsed = '';
 
-        $maxRounds = 4;
-        $round = 0;
-        $currentResponse = $aiResponse;
-        $convHistory = $messages;
+        for ($modelAttempt = 0; $modelAttempt < $maxModelFailovers; $modelAttempt++) {
+            $aiResponse = empty($excludedModels)
+                ? $this->aiRouter->chatWithFailover($messages, $tools, $systemPrompt)
+                : $this->aiRouter->chatWithFailover($messages, $tools, $systemPrompt, [], $excludedModels);
 
-        while ($round < $maxRounds) {
-            $round++;
-            $toolCalls = $currentResponse['message']['tool_calls'] ?? null;
-            $text = (string) ($currentResponse['message']['content'] ?? '');
-            if (trim($text) !== '') {
-                $summaryReply = $text;
-            }
+            $currentModelUsed = (string) ($aiResponse['model_used'] ?? '');
+            $currentProviderId = $aiResponse['provider_id'] ?? null;
+            $providerUsed = ($aiResponse['provider_used'] ?? 'AI Provider') . ($currentModelUsed !== '' ? ' (' . $currentModelUsed . ')' : '');
+            $lastProviderUsed = $providerUsed;
+            $tokensDeducted += (int) ($aiResponse['usage']['total_tokens'] ?? 1500);
 
-            $toolResultsThisRound = [];
+            $maxRounds = 4;
+            $round = 0;
+            $currentResponse = $aiResponse;
+            $convHistory = $messages;
 
-            // 1. Eksekusi seluruh tool_calls secara presisi
-            if (!empty($toolCalls) && is_array($toolCalls)) {
-                foreach ($toolCalls as $call) {
-                    $fnName = $call['function']['name'] ?? '';
-                    $rawArgs = $call['function']['arguments'] ?? '{}';
-                    $args = is_array($rawArgs) ? $rawArgs : (json_decode((string) $rawArgs, true) ?? []);
-
-                    // Normalisasi alias parameter path -> relative_path
-                    if (in_array($fnName, ['write_file', 'patch_file'], true) && empty($args['relative_path']) && !empty($args['path'])) {
-                        $args['relative_path'] = $args['path'];
+            try {
+                while ($round < $maxRounds) {
+                    $round++;
+                    $toolCalls = $currentResponse['message']['tool_calls'] ?? null;
+                    $text = (string) ($currentResponse['message']['content'] ?? '');
+                    if (trim($text) !== '') {
+                        $summaryReply = $text;
                     }
 
-                    $execResult = $this->toolExecutor->executeToolCall($project, $fnName, $args);
+                    $toolResultsThisRound = [];
 
-                    // Jika AI menulis root index.php/index.html tanpa folder public/, cerminkan juga ke public/
-                    if ($fnName === 'write_file' && ($execResult['status'] ?? '') === 'success') {
-                        $relPath = ltrim((string) ($args['relative_path'] ?? ''), '/');
-                        if (in_array($relPath, ['index.php', 'index.html'], true)) {
-                            $targetMirror = 'public/' . $relPath;
-                            if (!File::exists("{$storageDir}/{$targetMirror}")) {
-                                $this->toolExecutor->writeFile($project, $targetMirror, (string) ($args['content'] ?? ''));
-                                $generatedFiles[] = $targetMirror;
-                                $codeFilesWritten[] = $targetMirror;
+                    // 1. Eksekusi seluruh tool_calls secara presisi
+                    if (!empty($toolCalls) && is_array($toolCalls)) {
+                        foreach ($toolCalls as $call) {
+                            $fnName = $call['function']['name'] ?? '';
+                            $rawArgs = $call['function']['arguments'] ?? '{}';
+                            $args = is_array($rawArgs) ? $rawArgs : (json_decode((string) $rawArgs, true) ?? []);
+
+                            // Normalisasi alias parameter path -> relative_path
+                            if (in_array($fnName, ['write_file', 'patch_file'], true) && empty($args['relative_path']) && !empty($args['path'])) {
+                                $args['relative_path'] = $args['path'];
+                            }
+
+                            $execResult = $this->toolExecutor->executeToolCall($project, $fnName, $args);
+
+                            // Jika AI menulis root index.php/index.html tanpa folder public/, cerminkan juga ke public/
+                            if ($fnName === 'write_file' && ($execResult['status'] ?? '') === 'success') {
+                                $relPath = ltrim((string) ($args['relative_path'] ?? ''), '/');
+                                if (in_array($relPath, ['index.php', 'index.html'], true)) {
+                                    $targetMirror = 'public/' . $relPath;
+                                    if (!File::exists("{$storageDir}/{$targetMirror}")) {
+                                        $this->toolExecutor->writeFile($project, $targetMirror, (string) ($args['content'] ?? ''));
+                                        $generatedFiles[] = $targetMirror;
+                                        $codeFilesWritten[] = $targetMirror;
+                                    }
+                                }
+                            }
+
+                            $cleanCall = $call;
+                            unset($cleanCall['_gemini_part']);
+                            $executedToolCalls[] = $cleanCall;
+
+                            $toolResultsThisRound[] = [
+                                'call_id' => $call['id'] ?? null,
+                                'tool' => $fnName,
+                                'result' => $execResult,
+                            ];
+
+                            if (in_array($fnName, ['write_file', 'patch_file'], true) && ($execResult['status'] ?? '') === 'success') {
+                                $writtenRel = $execResult['file'] ?? ($args['relative_path'] ?? '');
+                                if ($writtenRel !== '') {
+                                    $generatedFiles[] = $writtenRel;
+                                    $codeFilesWritten[] = $writtenRel;
+                                }
                             }
                         }
                     }
 
-                    $cleanCall = $call;
-                    unset($cleanCall['_gemini_part']);
-                    $executedToolCalls[] = $cleanCall;
-
-                    $toolResultsThisRound[] = [
-                        'call_id' => $call['id'] ?? null,
-                        'tool' => $fnName,
-                        'result' => $execResult,
-                    ];
-
-                    if (in_array($fnName, ['write_file', 'patch_file'], true) && ($execResult['status'] ?? '') === 'success') {
-                        $writtenRel = $execResult['file'] ?? ($args['relative_path'] ?? '');
-                        if ($writtenRel !== '') {
-                            $generatedFiles[] = $writtenRel;
-                            $codeFilesWritten[] = $writtenRel;
+                    // 2. Ekstraksi blok kode jika model merespons dalam format markdown ```path ... ``` atau HTML/PHP langsung
+                    if (preg_match_all('/```(?:[a-zA-Z0-9_\-\.]+)?\s*(?:\/\/\s*|#\s*)?([a-zA-Z0-9_\-\.\/]+\.[a-zA-Z0-9]+)\r?\n([\s\S]*?)```/', $text, $matches, PREG_SET_ORDER)) {
+                        foreach ($matches as $m) {
+                            $path = trim($m[1]);
+                            $content = $m[2];
+                            if ($path !== '' && trim($content) !== '' && !str_contains($path, '..')) {
+                                $this->toolExecutor->writeFile($project, $path, $content);
+                                $generatedFiles[] = $path;
+                                $codeFilesWritten[] = $path;
+                            }
+                        }
+                    } elseif (!$hasUsableFrontend() && preg_match('/```(?:php|html|phtml)?\s*\r?\n([\s\S]*?)```/i', $text, $singleBlock)) {
+                        $candidateCode = trim($singleBlock[1]);
+                        if (strlen($candidateCode) >= 300 && preg_match('/<(?:!doctype|html|body|section|header|nav|main)/i', $candidateCode)) {
+                            $primaryTarget = in_array($stack, ['laravel', 'php'], true) ? 'public/index.php' : 'public/index.html';
+                            $this->toolExecutor->writeFile($project, $primaryTarget, $candidateCode);
+                            $generatedFiles[] = $primaryTarget;
+                            $codeFilesWritten[] = $primaryTarget;
                         }
                     }
-                }
-            }
 
-            // 2. Ekstraksi blok kode jika model merespons dalam format markdown ```path ... ``` atau HTML/PHP langsung
-            if (preg_match_all('/```(?:[a-zA-Z0-9_\-\.]+)?\s*(?:\/\/\s*|#\s*)?([a-zA-Z0-9_\-\.\/]+\.[a-zA-Z0-9]+)\r?\n([\s\S]*?)```/', $text, $matches, PREG_SET_ORDER)) {
-                foreach ($matches as $m) {
-                    $path = trim($m[1]);
-                    $content = $m[2];
-                    if ($path !== '' && trim($content) !== '' && !str_contains($path, '..')) {
-                        $this->toolExecutor->writeFile($project, $path, $content);
-                        $generatedFiles[] = $path;
-                        $codeFilesWritten[] = $path;
+                    if ($hasUsableFrontend()) {
+                        $aiSuccess = true;
+                        break 2;
+                    }
+
+                    // Jika belum ada frontend utuh & AI memanggil tool, minta AI melanjutkan penulisan berkas antarmuka utama
+                    if ($round < $maxRounds && !empty($toolCalls) && !empty($toolResultsThisRound)) {
+                        $primaryTarget = in_array($stack, ['laravel', 'php'], true) ? 'public/index.php' : 'public/index.html';
+                        $lastIdx = count($toolResultsThisRound) - 1;
+                        if ($lastIdx >= 0 && is_array($toolResultsThisRound[$lastIdx]['result'])) {
+                            $toolResultsThisRound[$lastIdx]['result']['next_required_step'] = "Berkas antarmuka utama `{$primaryTarget}` BELUM dibuat. Panggil `write_file` untuk `{$primaryTarget}` SEKARANG dengan struktur web profesional lengkap (Sticky Navbar, Hero, Fitur/Katalog, Paket/Layanan, Cara Kerja, Testimoni, FAQ, Kontak, Footer) sesuai PRD pengguna.";
+                        }
+
+                        $currentResponse = $this->aiRouter->chatWithToolResults(
+                            $convHistory,
+                            $tools,
+                            $systemPrompt,
+                            $toolCalls,
+                            $toolResultsThisRound
+                        );
+                        $tokensDeducted += (int) ($currentResponse['usage']['total_tokens'] ?? 0);
+                    } else {
+                        break;
                     }
                 }
-            } elseif (!$hasUsableFrontend() && preg_match('/```(?:php|html|phtml)?\s*\r?\n([\s\S]*?)```/i', $text, $singleBlock)) {
-                $candidateCode = trim($singleBlock[1]);
-                if (strlen($candidateCode) >= 300 && preg_match('/<(?:!doctype|html|body|section|header|nav|main)/i', $candidateCode)) {
-                    $primaryTarget = in_array($stack, ['laravel', 'php'], true) ? 'public/index.php' : 'public/index.html';
-                    $this->toolExecutor->writeFile($project, $primaryTarget, $candidateCode);
-                    $generatedFiles[] = $primaryTarget;
-                    $codeFilesWritten[] = $primaryTarget;
-                }
+            } catch (\Throwable $roundErr) {
+                \Illuminate\Support\Facades\Log::warning('ProjectGeneratorService putaran model gagal, mencoba model cadangan.', [
+                    'project_id' => $project->id,
+                    'provider' => $providerUsed,
+                    'error' => $roundErr->getMessage(),
+                ]);
             }
 
-            if ($hasUsableFrontend()) {
-                $aiSuccess = true;
-                if (!empty($toolCalls) && !empty($toolResultsThisRound) && trim($summaryReply) === '' && $round < $maxRounds) {
-                    // Tool sudah selesai menulis frontend; berhenti dengan bersih tanpa loop tak perlu
-                }
+            // Jika model saat ini belum menghasilkan frontend utuh, tandai sebagai excluded lalu otomatis failover ke model/provider urutan berikutnya
+            $excludeKey = $currentProviderId ? "{$currentProviderId}:{$currentModelUsed}" : $currentModelUsed;
+            if ($excludeKey === '' || in_array($excludeKey, $excludedModels, true)) {
                 break;
             }
-
-            // Jika belum ada frontend utuh & AI memanggil tool, minta AI melanjutkan penulisan berkas antarmuka utama
-            if ($round < $maxRounds && !empty($toolCalls) && !empty($toolResultsThisRound)) {
-                $primaryTarget = in_array($stack, ['laravel', 'php'], true) ? 'public/index.php' : 'public/index.html';
-                $lastIdx = count($toolResultsThisRound) - 1;
-                if ($lastIdx >= 0 && is_array($toolResultsThisRound[$lastIdx]['result'])) {
-                    $toolResultsThisRound[$lastIdx]['result']['next_required_step'] = "Berkas antarmuka utama `{$primaryTarget}` BELUM dibuat. Panggil `write_file` untuk `{$primaryTarget}` SEKARANG dengan struktur web profesional lengkap (Sticky Navbar, Hero, Fitur/Katalog, Paket/Layanan, Cara Kerja, Testimoni, FAQ, Kontak, Footer) sesuai PRD pengguna.";
-                }
-
-                $currentResponse = $this->aiRouter->chatWithToolResults(
-                    $convHistory,
-                    $tools,
-                    $systemPrompt,
-                    $toolCalls,
-                    $toolResultsThisRound
-                );
-                $tokensDeducted += (int) ($currentResponse['usage']['total_tokens'] ?? 0);
-            } else {
-                break;
-            }
+            $excludedModels[] = $excludeKey;
         }
 
         if (!$aiSuccess || !$hasUsableFrontend()) {
-            throw new Exception("Model AI ({$providerUsed}) belum menghasilkan kode halaman utama website yang valid dan lengkap sesuai PRD. Kemungkinan model sedang sibuk atau respons terputus sebelum menulis file antarmuka. Silakan coba generate ulang.");
+            \Illuminate\Support\Facades\Log::warning('ProjectGeneratorService gagal menghasilkan frontend lengkap setelah failover.', [
+                'project_id' => $project->id,
+                'last_provider' => $lastProviderUsed,
+                'excluded_models' => $excludedModels,
+            ]);
+            throw new Exception('Layanan AI sedang sibuk atau mengalami gangguan sementara saat membangun website Anda. Silakan coba kembali beberapa saat lagi.');
         }
 
         if (trim($summaryReply) === '') {

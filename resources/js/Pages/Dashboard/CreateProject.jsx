@@ -258,13 +258,13 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
 
             let msg = '';
             if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-                msg = 'Koneksi internet Anda terputus. Periksa jaringan Anda lalu coba generate kembali.';
+                msg = 'Koneksi internet Anda sedang bermasalah atau terputus. Silakan periksa koneksi internet Anda lalu coba kembali.';
             } else if (!err.response || err.code === 'ERR_NETWORK') {
-                msg = 'Koneksi internet Anda bermasalah atau terputus ke server saat proses AI berjalan. Pastikan jaringan stabil lalu coba kembali.';
-            } else if (err.response?.status === 502 || err.response?.status === 504) {
-                msg = `Server hosting memutus koneksi karena model AI membutuhkan waktu terlalu lama (HTTP ${err.response.status}). Silakan coba ulang atau gunakan model AI yang lebih cepat di panel admin.`;
+                msg = 'Koneksi internet Anda sedang bermasalah atau terputus. Silakan periksa koneksi internet Anda lalu coba kembali.';
+            } else if (err.response?.status >= 500) {
+                msg = err.response?.data?.message || 'Layanan web sedang mengalami gangguan sementara saat ini. Silakan coba kembali beberapa saat lagi.';
             } else {
-                msg = err.response?.data?.message || err.message || 'Model AI sedang sibuk atau gagal merespons permintaan Anda. Silakan coba kembali.';
+                msg = err.response?.data?.message || 'Layanan web sedang sibuk atau mengalami gangguan sementara saat ini. Silakan coba kembali beberapa saat lagi.';
             }
             setErrorMsg(msg);
         }

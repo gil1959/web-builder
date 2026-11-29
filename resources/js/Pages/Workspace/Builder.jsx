@@ -337,8 +337,8 @@ export default function Builder({
                     id: Date.now() + 1,
                     role: 'assistant',
                     is_error: true,
-                    provider_used: 'Status Sistem AI',
-                    content: data.message || 'Model AI sedang sibuk atau mengalami kendala saat memproses permintaan Anda. Silakan coba kembali.',
+                    provider_used: 'Pemberitahuan Sistem',
+                    content: data.message || 'Layanan AI sedang mengalami gangguan sementara saat ini. Silakan coba kembali beberapa saat lagi.',
                     created_at: new Date().toISOString(),
                 };
                 setMessages((prev) => [...prev, errorMsg]);
@@ -346,19 +346,19 @@ export default function Builder({
         } catch (err) {
             let errMsg = '';
             if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-                errMsg = 'Koneksi internet Anda terputus. Periksa jaringan Anda lalu kirim ulang instruksi Anda.';
+                errMsg = 'Koneksi internet Anda sedang bermasalah atau terputus. Silakan periksa koneksi internet Anda lalu kirim ulang pesan Anda.';
             } else if (!err.response || err.code === 'ERR_NETWORK') {
-                errMsg = 'Koneksi internet Anda bermasalah atau terputus ke server. Pastikan koneksi internet aktif lalu coba kembali.';
-            } else if (err.response?.status === 502 || err.response?.status === 504) {
-                errMsg = `Server hosting memutus koneksi karena model AI membutuhkan waktu terlalu lama (HTTP ${err.response.status}). Silakan coba kembali.`;
+                errMsg = 'Koneksi internet Anda sedang bermasalah atau terputus. Silakan periksa koneksi internet Anda lalu kirim ulang pesan Anda.';
+            } else if (err.response?.status >= 500) {
+                errMsg = err.response?.data?.message || 'Layanan web sedang mengalami gangguan sementara saat ini. Silakan coba kembali beberapa saat lagi.';
             } else {
-                errMsg = err.response?.data?.message || 'Model AI sedang sibuk atau gagal merespons permintaan Anda. Silakan coba kembali.';
+                errMsg = err.response?.data?.message || 'Layanan web sedang mengalami gangguan sementara saat ini. Silakan coba kembali beberapa saat lagi.';
             }
             const errorMsg = {
                 id: Date.now() + 1,
                 role: 'assistant',
                 is_error: true,
-                provider_used: 'Notifikasi Error AI / Jaringan',
+                provider_used: 'Pemberitahuan Sistem',
                 content: errMsg,
                 created_at: new Date().toISOString(),
             };

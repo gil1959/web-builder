@@ -195,29 +195,31 @@ class ProjectController extends Controller
             'android_app_name' => $validated['name'],
         ]);
 
-        // Rekayasa penuh oleh AI tanpa fallback website palsu; kembalikan pesan error jelas bila AI gagal/sibuk
+        // Rekayasa penuh oleh AI tanpa fallback website palsu; catat log teknis dan tampilkan pesan aman ke pengguna
         try {
             $genResult = $generator->generate($project);
         } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::error('Project generation failed', [
+                'project_id' => $project->id,
+                'subdomain' => $project->subdomain,
+                'error' => $e->getMessage(),
+            ]);
+
             if (File::exists($project->absolute_storage_path)) {
                 File::deleteDirectory($project->absolute_storage_path);
             }
             $project->delete();
 
-            $errMsg = $e->getMessage() ?: 'Model AI gagal memproses permintaan Anda. Silakan coba kembali.';
-            $lower = strtolower($errMsg);
-            $statusCode = (str_contains($lower, 'kuota') || str_contains($lower, 'kunci api') || str_contains($lower, 'nonaktif') || str_contains($lower, 'tidak dikenali'))
-                ? 422
-                : 503;
+            $userMessage = 'Layanan AI sedang sibuk atau mengalami gangguan sementara saat ini. Silakan coba kembali beberapa saat lagi.';
 
             if ($request->wantsJson()) {
                 return response()->json([
                     'status' => 'error',
-                    'message' => $errMsg,
-                ], $statusCode);
+                    'message' => $userMessage,
+                ], 503);
             }
 
-            return back()->withInput()->with('error', $errMsg);
+            return back()->withInput()->with('error', $userMessage);
         }
 
         if ($request->wantsJson()) {

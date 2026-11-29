@@ -1401,7 +1401,7 @@ class PlatformTest extends TestCase
 
         $mockRouter = \Mockery::mock(\App\Services\Ai\MultiAiRouterService::class);
         $mockRouter->shouldReceive('chatWithFailover')->once()->andThrow(
-            new \Exception('Kuota atau saldo API model AI sudah habis (HTTP 429/402). Silakan hubungi administrator untuk mengisi ulang saldo API.')
+            new \Exception('Layanan AI sedang sibuk atau mengalami gangguan sementara saat ini. Silakan coba kembali beberapa saat lagi.')
         );
         $this->app->instance(\App\Services\Ai\MultiAiRouterService::class, $mockRouter);
 
@@ -1412,9 +1412,165 @@ class PlatformTest extends TestCase
 
         $res->assertStatus(422);
         $res->assertJsonPath('status', 'error');
-        $this->assertStringContainsString('Kuota atau saldo API', $res->json('message'));
+        $msg = (string) $res->json('message');
+        $this->assertStringContainsString('sedang sibuk', $msg);
+        $this->assertStringNotContainsString('HTTP 429', $msg);
+        $this->assertStringNotContainsString('platform.openai.com', $msg);
+        $this->assertStringNotContainsString('saldo API', $msg);
         $this->assertEquals(25000, $user->fresh()->ai_credits);
         $this->assertEquals($beforeCount, $project->messages()->count());
+    }
+
+    public function test_multi_ai_router_fails_over_from_provider_1_to_provider_2_and_hides_internal_details(): void
+    {
+        // Nonaktifkan sementara provider lain yang punya api_key agar uji terisolasi penuh
+        AiProvider::query()->update(['api_key' => '']);
+
+        $p1 = AiProvider::create([
+            'name' => 'openai_failover_test',
+            'model_id' => 'gpt-6-astra, gpt-6.1-sol',
+            'base_url' => 'https://api.openai.com/v1',
+            'api_key' => \Illuminate\Support\Facades\Crypt::encryptString('sk-test-1'),
+            'priority' => 1,
+            'status' => 'active',
+            'total_tokens_used' => 0,
+        ]);
+
+        $p2 = AiProvider::create([
+            'name' => 'gemini_failover_test',
+            'model_id' => 'gemini-3.5-flash-lite',
+            'base_url' => 'https://generativelanguage.googleapis.com/v1beta/openai',
+            'api_key' => \Illuminate\Support\Facades\Crypt::encryptString('AIza-test-2'),
+            'priority' => 2,
+            'status' => 'active',
+            'total_tokens_used' => 0,
+        ]);
+
+        try {
+            $openAiCalls = 0;
+            $forceAllFail = false;
+            \Illuminate\Support\Facades\Http::fake(function (\Illuminate\Http\Client\Request $request) use (&$openAiCalls, &$forceAllFail) {
+                if ($forceAllFail || str_contains($request->url(), 'api.openai.com')) {
+                    if (str_contains($request->url(), 'api.openai.com')) {
+                        $openAiCalls++;
+                    }
+                    return \Illuminate\Support\Facades\Http::response([
+                        'error' => [
+                            'message' => 'You have no credits remaining. Add credits to continue using the API at https://platform.openai.com/settings/organization',
+                        ],
+                    ], 429);
+                }
+
+                return \Illuminate\Support\Facades\Http::response([
+                    'candidates' => [[
+                        'content' => ['parts' => [['text' => 'Halo dari Gemini cadangan']]],
+                    ]],
+                ], 200);
+            });
+
+            $router = new \App\Services\Ai\MultiAiRouterService();
+            $res = $router->chatWithFailover([['role' => 'user', 'content' => 'Halo']]);
+
+            // Pastikan Provider #1 hanya dipanggil 1x (fast-fail) lalu otomatis pindah ke Provider #2
+            $this->assertEquals(1, $openAiCalls);
+            $this->assertEquals('exhausted', $p1->fresh()->status);
+            $this->assertEquals('gemini_failover_test', $res['provider_used']);
+            $this->assertEquals('Halo dari Gemini cadangan', $res['message']['content']);
+
+            // Uji ketika SELURUH provider gagal: pesan error ke user bersih tanpa rincian internal/billing/URL
+            $p1->update(['status' => 'active']);
+            $forceAllFail = true;
+
+            $thrown = null;
+            try {
+                $router->chatWithFailover([['role' => 'user', 'content' => 'Halo lagi']]);
+            } catch (\Throwable $ex) {
+                $thrown = $ex;
+            }
+
+            $this->assertNotNull($thrown, 'Seharusnya melempar Exception saat semua provider gagal.');
+            $m = $thrown->getMessage();
+            $this->assertStringContainsString('sedang sibuk', $m);
+            $this->assertStringNotContainsString('openai', strtolower($m));
+            $this->assertStringNotContainsString('gpt-6-astra', strtolower($m));
+            $this->assertStringNotContainsString('http 429', strtolower($m));
+            $this->assertStringNotContainsString('platform.openai.com', strtolower($m));
+            $this->assertStringNotContainsString('credits remaining', strtolower($m));
+        } finally {
+            $p1->delete();
+            $p2->delete();
+        }
+    }
+
+    public function test_project_generator_fails_over_to_second_model_when_first_model_returns_unusable_output(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro', 'ai_credits' => 50000]);
+        $subdomain = 'tfo' . substr(uniqid(), -6);
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Klinik Amanah Failover',
+            'subdomain' => $subdomain,
+            'storage_path' => "workspaces/{$subdomain}",
+            'description' => 'Web klinik kesehatan keluarga.',
+            'tech_stack' => 'laravel',
+            'status' => 'active',
+            'is_live' => true,
+        ]);
+
+        try {
+            $mockRouter = \Mockery::mock(\App\Services\Ai\MultiAiRouterService::class);
+            $attempt = 0;
+            $capturedExcluded = [];
+            $mockRouter->shouldReceive('chatWithFailover')->twice()->andReturnUsing(
+                function ($msgs, $tools, $sys, $att = [], $excluded = []) use (&$attempt, &$capturedExcluded) {
+                    $attempt++;
+                    $capturedExcluded = $excluded;
+                    if ($attempt === 1) {
+                        return [
+                            'provider_id' => 10,
+                            'provider_used' => 'Mock Primary',
+                            'model_used' => 'model-rusak',
+                            'usage' => ['total_tokens' => 100],
+                            'message' => ['content' => 'Saya tidak menulis file apa pun.', 'tool_calls' => []],
+                        ];
+                    }
+
+                    return [
+                        'provider_id' => 20,
+                        'provider_used' => 'Mock Fallback',
+                        'model_used' => 'model-cadangan',
+                        'usage' => ['total_tokens' => 900],
+                        'message' => [
+                            'content' => 'Website Klinik Amanah Failover selesai dibuat.',
+                            'tool_calls' => [[
+                                'id' => 'fo_call_1',
+                                'function' => [
+                                    'name' => 'write_file',
+                                    'arguments' => json_encode([
+                                        'relative_path' => 'public/index.php',
+                                        'content' => '<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Klinik Amanah Failover</title></head><body><header><nav>Klinik Amanah</nav></header><main><section><h1>Layanan Kesehatan</h1><p>Pendaftaran pasien online, jadwal dokter spesialis, dan informasi fasilitas lengkap.</p></section></main><footer><p>Klinik Amanah</p></footer></body></html>',
+                                    ]),
+                                ],
+                            ]],
+                        ],
+                    ];
+                }
+            );
+
+            $generator = new \App\Services\Ai\ProjectGeneratorService(
+                $mockRouter,
+                new \App\Services\Ai\WorkspaceToolExecutor()
+            );
+
+            $res = $generator->generate($project);
+            $this->assertEquals('success', $res['status']);
+            $this->assertContains('10:model-rusak', $capturedExcluded);
+            $this->assertStringContainsString('Klinik Amanah Failover', file_get_contents($project->absolute_storage_path . '/public/index.php'));
+        } finally {
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+        }
     }
 
     public function test_ai_provider_connection_routes_codex_to_responses_and_sets_gemini_thinking_budget(): void
