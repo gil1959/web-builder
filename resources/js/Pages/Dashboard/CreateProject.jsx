@@ -208,21 +208,21 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
             formData.append('_token', token);
         }
 
-        // Simulasi Telemetry Progress Bar
+        // Indikator Progres Pembuatan AI Tanpa Batas Timeout Sisi Klien
         const timer1 = setTimeout(() => {
             setGenerationProgress(35);
-            setCurrentTaskLabel(`Menyusun arsitektur sistem modular berstandar ${selectedStack.toUpperCase()}...`);
+            setCurrentTaskLabel(`Mengirimkan PRD & desain ke model AI (${selectedStack.toUpperCase()})...`);
         }, 1200);
 
         const timer2 = setTimeout(() => {
             setGenerationProgress(65);
-            setCurrentTaskLabel('Membangun komponen UI, relasi data SQLite, dan logika interaktif...');
-        }, 3000);
+            setCurrentTaskLabel('AI sedang menyusun struktur halaman lengkap, logika backend, dan aset web...');
+        }, 4000);
 
         const timer3 = setTimeout(() => {
             setGenerationProgress(85);
-            setCurrentTaskLabel('Menyinkronkan skema desain, verifikasi berkas, dan aktivasi studio...');
-        }, 5500);
+            setCurrentTaskLabel('Menyimpan berkas ruang kerja & memverifikasi hasil generasi AI (mohon tunggu)...');
+        }, 10000);
 
         try {
             const res = await axios.post('/projects', formData, {
@@ -233,7 +233,7 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
                     'Accept': 'application/json',
                 },
                 withCredentials: true,
-                timeout: 120000,
+                timeout: 0,
             });
 
             clearTimeout(timer1);
@@ -241,7 +241,7 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
             clearTimeout(timer3);
 
             setGenerationProgress(100);
-            setCurrentTaskLabel('Aplikasi web berhasil direkayasa seutuhnya! Mengalihkan ke studio ruang kerja...');
+            setCurrentTaskLabel('Aplikasi web berhasil direkayasa oleh AI! Mengalihkan ke studio ruang kerja...');
 
             setTimeout(() => {
                 if (res.data?.redirect_url) {
@@ -255,7 +255,17 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
             clearTimeout(timer2);
             clearTimeout(timer3);
             setIsGenerating(false);
-            const msg = err.response?.data?.message || err.message || 'Terjadi kendala jaringan saat merekayasa aplikasi.';
+
+            let msg = '';
+            if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+                msg = 'Koneksi internet Anda terputus. Periksa jaringan Anda lalu coba generate kembali.';
+            } else if (!err.response || err.code === 'ERR_NETWORK') {
+                msg = 'Koneksi internet Anda bermasalah atau terputus ke server saat proses AI berjalan. Pastikan jaringan stabil lalu coba kembali.';
+            } else if (err.response?.status === 502 || err.response?.status === 504) {
+                msg = `Server hosting memutus koneksi karena model AI membutuhkan waktu terlalu lama (HTTP ${err.response.status}). Silakan coba ulang atau gunakan model AI yang lebih cepat di panel admin.`;
+            } else {
+                msg = err.response?.data?.message || err.message || 'Model AI sedang sibuk atau gagal merespons permintaan Anda. Silakan coba kembali.';
+            }
             setErrorMsg(msg);
         }
     };

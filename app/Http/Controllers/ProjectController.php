@@ -65,6 +65,10 @@ class ProjectController extends Controller
 
     public function store(Request $request, ProjectGeneratorService $generator): JsonResponse|RedirectResponse
     {
+        @set_time_limit(0);
+        @ini_set('max_execution_time', '0');
+        @ini_set('memory_limit', '512M');
+
         $user = $request->user();
         $maxProjects = $user->max_projects;
 
@@ -128,15 +132,28 @@ class ProjectController extends Controller
             $file->move($dest, $fileName);
             $prdFilePath = 'prds/' . $fileName;
 
-            // Jika formatnya txt/md, baca juga isi teksnya untuk memperkaya requirements
+            // Baca isi file PRD (txt, md, maupun docx) untuk memperkaya konteks generator AI
             $ext = strtolower($file->getClientOriginalExtension());
-            if (in_array($ext, ['txt', 'md'])) {
-                $fullPrdPath = storage_path('app/' . $prdFilePath);
-                if (File::exists($fullPrdPath)) {
-                    $fileContent = File::get($fullPrdPath);
-                    $requirements = ($requirements !== '' ? $requirements . "\n\n" : "") .
-                                    "--- ISI DOKUMEN PRD ---\n" . substr($fileContent, 0, 5000);
+            $fullPrdPath = storage_path('app/' . $prdFilePath);
+            $extractedPrdText = '';
+
+            if (in_array($ext, ['txt', 'md']) && File::exists($fullPrdPath)) {
+                $extractedPrdText = File::get($fullPrdPath);
+            } elseif ($ext === 'docx' && File::exists($fullPrdPath) && class_exists(\ZipArchive::class)) {
+                $zip = new \ZipArchive();
+                if ($zip->open($fullPrdPath) === true) {
+                    $xmlContent = $zip->getFromName('word/document.xml');
+                    $zip->close();
+                    if ($xmlContent !== false) {
+                        $xmlContent = str_replace(['</w:p>', '</w:tr>', '<w:br/>', '<w:tab/>'], ["\n", "\n", "\n", "\t"], $xmlContent);
+                        $extractedPrdText = trim(html_entity_decode(strip_tags($xmlContent), ENT_QUOTES | ENT_XML1, 'UTF-8'));
+                    }
                 }
+            }
+
+            if ($extractedPrdText !== '') {
+                $requirements = ($requirements !== '' ? $requirements . "\n\n" : '') .
+                                "--- ISI DOKUMEN PRD ---\n" . mb_substr($extractedPrdText, 0, 40000);
             }
         }
 
@@ -178,8 +195,30 @@ class ProjectController extends Controller
             'android_app_name' => $validated['name'],
         ]);
 
-        // Rekayasa penuh satu klik oleh ProjectGeneratorService
-        $genResult = $generator->generate($project);
+        // Rekayasa penuh oleh AI tanpa fallback website palsu; kembalikan pesan error jelas bila AI gagal/sibuk
+        try {
+            $genResult = $generator->generate($project);
+        } catch (\Throwable $e) {
+            if (File::exists($project->absolute_storage_path)) {
+                File::deleteDirectory($project->absolute_storage_path);
+            }
+            $project->delete();
+
+            $errMsg = $e->getMessage() ?: 'Model AI gagal memproses permintaan Anda. Silakan coba kembali.';
+            $lower = strtolower($errMsg);
+            $statusCode = (str_contains($lower, 'kuota') || str_contains($lower, 'kunci api') || str_contains($lower, 'nonaktif') || str_contains($lower, 'tidak dikenali'))
+                ? 422
+                : 503;
+
+            if ($request->wantsJson()) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => $errMsg,
+                ], $statusCode);
+            }
+
+            return back()->withInput()->with('error', $errMsg);
+        }
 
         if ($request->wantsJson()) {
             return response()->json([

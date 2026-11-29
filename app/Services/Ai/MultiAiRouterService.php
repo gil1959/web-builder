@@ -3,6 +3,7 @@
 namespace App\Services\Ai;
 
 use App\Models\AiProvider;
+use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
 use Exception;
 
@@ -10,6 +11,9 @@ class MultiAiRouterService
 {
     public function chatWithFailover(array $messages, array $tools = [], string $systemPrompt = '', array $attachments = []): array
     {
+        @set_time_limit(0);
+        @ini_set('max_execution_time', '0');
+
         $providers = AiProvider::where(function ($q) {
                 $q->where('status', 'active')
                   ->orWhere(function ($q2) {
@@ -26,7 +30,7 @@ class MultiAiRouterService
             ->get();
 
         if ($providers->isEmpty()) {
-            throw new Exception("Seluruh provider AI sedang tidak aktif, kehabisan kuota, atau kunci API belum dikonfigurasi di dasbor admin.");
+            throw new Exception('Seluruh provider AI sedang nonaktif, kunci API belum diisi, atau saldo API habis di panel admin.');
         }
 
         $formattedMessages = [];
@@ -35,257 +39,182 @@ class MultiAiRouterService
         }
         $formattedMessages = array_merge($formattedMessages, $messages);
 
+        $attemptErrors = [];
+
         foreach ($providers as $provider) {
             try {
                 if ($provider->status === 'rate_limited') {
                     $provider->update(['status' => 'active', 'cooldown_until' => null]);
                 }
 
-                $payload = [
-                    'model' => $provider->model_id,
-                    'messages' => $formattedMessages,
-                    'temperature' => 0.2,
-                ];
-
-                if (!empty($tools)) {
-                    $payload['tools'] = $this->formatOpenAiTools($tools);
-                    $payload['tool_choice'] = 'auto';
+                $apiKey = $provider->decrypted_api_key;
+                if (empty($apiKey)) {
+                    $attemptErrors[] = [
+                        'provider' => $provider->name,
+                        'model' => (string) $provider->model_id,
+                        'status' => 401,
+                        'message' => 'Kunci API kosong.',
+                    ];
+                    continue;
                 }
 
-                $apiKey = $provider->decrypted_api_key;
-                if (!empty($apiKey)) {
-                    $models = array_values(array_filter(array_map('trim', explode(',', (string) $provider->model_id))));
-                    if (empty($models)) {
-                        $models = [$provider->model_id];
-                    }
+                $models = array_values(array_filter(array_map('trim', explode(',', (string) $provider->model_id))));
+                if (empty($models)) {
+                    $models = [(string) $provider->model_id];
+                }
 
-                    $isGemini = str_contains(strtolower($provider->base_url), 'generativelanguage.googleapis.com');
+                $isGemini = str_contains(strtolower((string) $provider->base_url), 'generativelanguage.googleapis.com');
+                $lastResponse = null;
+                $lastException = null;
 
-                    // Gunakan hanya model-model yang dikonfigurasi secara eksplisit oleh pengguna
-                    $lastResponse = null;
-                    $lastException = null;
+                foreach ($models as $currentModel) {
+                    try {
+                        // 1. Google Gemini Native API
+                        if ($isGemini) {
+                            $nativeResult = $this->callGeminiNative(
+                                $provider,
+                                $apiKey,
+                                $currentModel,
+                                $formattedMessages,
+                                $tools,
+                                $attachments
+                            );
 
-                    foreach ($models as $currentModel) {
-                        try {
-                            // 1. Jika Google Gemini, panggil API Asli generateContent dengan x-goog-api-key dan multimodal
-                            if ($isGemini) {
-                                try {
-                                    $nativeEndpoint = "https://generativelanguage.googleapis.com/v1beta/models/{$currentModel}:generateContent?key=" . urlencode($apiKey);
-                                    $contents = [];
-                                    $sysParts = [];
-                                    $msgCount = count($formattedMessages);
-                                    foreach ($formattedMessages as $idx => $msg) {
-                                        if ($msg['role'] === 'system') {
-                                            $sysParts[] = ['text' => $msg['content']];
-                                        } else {
-                                            $parts = [['text' => $msg['content']]];
-                                            // Tambahkan visual multimodal attachment jika ini pesan user terakhir
-                                            if ($msg['role'] === 'user' && $idx === ($msgCount - 1) && !empty($attachments)) {
-                                                foreach ($attachments as $att) {
-                                                    if (!empty($att['base64']) && !empty($att['mime_type']) && str_starts_with($att['mime_type'], 'image/')) {
-                                                        $parts[] = [
-                                                            'inlineData' => [
-                                                                'mimeType' => $att['mime_type'],
-                                                                'data' => $att['base64'],
-                                                            ],
-                                                        ];
-                                                    }
-                                                }
-                                            }
+                            if ($nativeResult['ok']) {
+                                return $nativeResult['result'];
+                            }
 
-                                            $contents[] = [
-                                                'role' => $msg['role'] === 'user' ? 'user' : 'model',
-                                                'parts' => $parts,
-                                            ];
-                                        }
-                                    }
+                            $lastResponse = $nativeResult['response'] ?? null;
+                            $lastException = $nativeResult['exception'] ?? null;
 
-                                    // Untuk pembuatan web riil & coding di studio, berikan performa AI penuh tanpa pemangkasan daya nalar (Full Reasoning)
-                                    $genConfig = [
-                                        'temperature' => 0.2,
-                                        'maxOutputTokens' => 16384,
-                                    ];
-
-                                    $geminiPayload = [
-                                        'contents' => $contents,
-                                        'generationConfig' => $genConfig,
-                                    ];
-                                    if (!empty($sysParts)) {
-                                        $geminiPayload['systemInstruction'] = ['parts' => $sysParts];
-                                    }
-                                    if (!empty($tools)) {
-                                        $geminiPayload['tools'] = [
-                                            [
-                                                'functionDeclarations' => array_map(function ($tool) {
-                                                    return [
-                                                        'name' => $tool['name'],
-                                                        'description' => $tool['description'],
-                                                        'parameters' => [
-                                                             'type' => 'OBJECT',
-                                                             'properties' => array_map(function ($prop) {
-                                                                 $pArray = (array) $prop;
-                                                                 return [
-                                                                     'type' => strtoupper($pArray['type'] ?? 'STRING'),
-                                                                     'description' => $pArray['description'] ?? '',
-                                                                 ];
-                                                             }, (array) ($tool['input_schema']['properties'] ?? [])),
-                                                             'required' => $tool['input_schema']['required'] ?? [],
-                                                        ],
-                                                    ];
-                                                }, $tools),
-                                            ],
-                                        ];
-                                    }
-
-                                    $response = Http::withoutVerifying()
-                                        ->withHeaders([
-                                            'x-goog-api-key' => $apiKey,
-                                        ])
-                                        ->withOptions([
-                                            'force_ip_resolve' => 'v4',
-                                            'curl' => [
-                                                CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,
-                                                CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
-                                            ],
-                                        ])
-                                        ->timeout(180)
-                                        ->post($nativeEndpoint, $geminiPayload);
-
-                                    if ($response->successful()) {
-                                        $data = $response->json();
-                                        $candidate = $data['candidates'][0] ?? null;
-                                        if ($candidate) {
-                                            $parts = $candidate['content']['parts'] ?? [];
-                                            $text = '';
-                                            $extractedToolCalls = [];
-
-                                            foreach ($parts as $part) {
-                                                if (!empty($part['text'])) {
-                                                    $text .= $part['text'];
-                                                }
-                                                if (!empty($part['functionCall'])) {
-                                                    $fnName = $part['functionCall']['name'] ?? '';
-                                                    $fnArgs = $part['functionCall']['args'] ?? [];
-                                                    $extractedToolCalls[] = [
-                                                        'id' => 'call_' . uniqid(),
-                                                        'type' => 'function',
-                                                        'function' => [
-                                                            'name' => $fnName,
-                                                            'arguments' => json_encode($fnArgs),
-                                                        ],
-                                                    ];
-                                                }
-                                            }
-
-                                            if (!empty($text) || !empty($extractedToolCalls)) {
-                                                $totalTokens = $data['usageMetadata']['totalTokenCount'] ?? 1500;
-                                                $provider->increment('total_tokens_used', $totalTokens);
-                                                $provider->update([
-                                                    'status' => 'active',
-                                                    'last_checked_at' => now(),
-                                                    'last_error' => null,
-                                                    'cooldown_until' => null,
-                                                ]);
-
-                                                $msgPayload = [
-                                                    'role' => 'assistant',
-                                                    'content' => !empty($text) ? $text : '',
-                                                ];
-                                                if (!empty($extractedToolCalls)) {
-                                                    $msgPayload['tool_calls'] = $extractedToolCalls;
-                                                }
-
-                                                return [
-                                                    'provider_used' => $provider->name,
-                                                    'model_used'    => $currentModel,
-                                                    'message'       => $msgPayload,
-                                                    'finish_reason' => !empty($extractedToolCalls) ? 'tool_calls' : 'stop',
-                                                    'usage'         => ['total_tokens' => $totalTokens],
-                                                ];
-                                            }
-                                        }
-                                    }
-                                    $lastResponse = $response;
-                                } catch (\Throwable $ne) {
-                                    // Native error atau timeout, lanjut coba format OpenAI
+                            if ($lastResponse) {
+                                $errInfo = $this->extractHttpErrorInfo($provider->name, $currentModel, $lastResponse);
+                                $attemptErrors[] = $errInfo;
+                                // Hanya coba endpoint OpenAI-compatible Gemini jika error 404/network, jangan ulangi bila auth/quota/503 jelas
+                                if (in_array($errInfo['status'], [400, 401, 402, 403, 429, 503], true)) {
+                                    continue;
                                 }
+                            } elseif ($lastException) {
+                                $attemptErrors[] = $this->extractExceptionErrorInfo($provider->name, $currentModel, $lastException);
+                                continue;
                             }
+                        }
 
-                            // 2. Endpoint Standar format OpenAI kompatibel
-                            $normalizedBase = $this->normalizeBaseUrl($provider->base_url);
-                            $openAiPayload = $this->buildOpenAiChatPayload($currentModel, $formattedMessages, $tools);
-                            $endpoint = rtrim($normalizedBase, '/') . '/chat/completions';
-                            if ($isGemini) {
-                                $endpoint .= (str_contains($endpoint, '?') ? '&' : '?') . 'key=' . urlencode($apiKey);
+                        // 2. OpenAI / OpenAI-Compatible Endpoints (termasuk /responses untuk model Codex)
+                        $normalizedBase = $this->normalizeBaseUrl((string) $provider->base_url);
+
+                        if ($this->isOpenAiResponsesOnlyModel($currentModel)) {
+                            $respResult = $this->callOpenAiResponsesEndpoint(
+                                $provider,
+                                $normalizedBase,
+                                $apiKey,
+                                $currentModel,
+                                $formattedMessages,
+                                $tools,
+                                $systemPrompt
+                            );
+                            if ($respResult['ok']) {
+                                return $respResult['result'];
                             }
-                            $requestHttp = Http::withoutVerifying()
-                                ->withOptions([
-                                    'force_ip_resolve' => 'v4',
-                                    'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
-                                ])
-                                ->withToken($apiKey)
-                                ->timeout(180);
-
-                            if ($isGemini) {
-                                $requestHttp = $requestHttp->withHeaders(['x-goog-api-key' => $apiKey]);
+                            $lastResponse = $respResult['response'] ?? null;
+                            if ($lastResponse) {
+                                $attemptErrors[] = $this->extractHttpErrorInfo($provider->name, $currentModel, $lastResponse);
                             }
-
-                            $response = $requestHttp->post($endpoint, $openAiPayload);
-
-                            if ($response->successful()) {
-                                $data = $response->json();
-                                $totalTokens = $data['usage']['total_tokens'] ?? 1000;
-                                $provider->increment('total_tokens_used', $totalTokens);
-                                $provider->update([
-                                    'status' => 'active',
-                                    'last_checked_at' => now(),
-                                    'last_error' => null,
-                                    'cooldown_until' => null,
-                                ]);
-
-                                return [
-                                    'provider_used' => $provider->name,
-                                    'model_used'    => $currentModel,
-                                    'message'       => $data['choices'][0]['message'],
-                                    'finish_reason' => $data['choices'][0]['finish_reason'] ?? 'stop',
-                                    'usage'         => $data['usage'] ?? ['total_tokens' => $totalTokens],
-                                ];
-                            }
-
-                            $lastResponse = $response;
-                        } catch (\Throwable $modelException) {
-                            $lastException = $modelException;
-                            // Model gagal atau timeout, jangan hentikan loop! Teruskan ke model failover berikutnya
                             continue;
                         }
-                    }
 
-                    // Jika seluruh model dalam provider ini tidak merespons
-                    if ($lastResponse) {
-                        $this->handleProviderFailure($provider, $lastResponse->status(), $lastResponse->body());
-                    } elseif ($lastException) {
-                        $provider->update([
-                            'status' => 'active',
-                            'last_checked_at' => now(),
-                            'last_error' => $lastException->getMessage(),
-                        ]);
+                        $openAiPayload = $this->buildOpenAiChatPayload($currentModel, $formattedMessages, $tools);
+                        $endpoint = rtrim($normalizedBase, '/') . '/chat/completions';
+                        if ($isGemini) {
+                            $endpoint .= (str_contains($endpoint, '?') ? '&' : '?') . 'key=' . urlencode($apiKey);
+                        }
+
+                        $requestHttp = Http::withoutVerifying()
+                            ->withOptions([
+                                'force_ip_resolve' => 'v4',
+                                'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
+                            ])
+                            ->withToken($apiKey)
+                            ->timeout(300);
+
+                        if ($isGemini) {
+                            $requestHttp = $requestHttp->withHeaders(['x-goog-api-key' => $apiKey]);
+                        }
+
+                        $response = $requestHttp->post($endpoint, $openAiPayload);
+
+                        // Jika model ternyata mewajibkan /v1/responses, alihkan otomatis
+                        if (!$response->successful() && in_array($response->status(), [400, 404], true) && str_contains(strtolower($response->body()), 'v1/responses')) {
+                            $respResult = $this->callOpenAiResponsesEndpoint(
+                                $provider,
+                                $normalizedBase,
+                                $apiKey,
+                                $currentModel,
+                                $formattedMessages,
+                                $tools,
+                                $systemPrompt
+                            );
+                            if ($respResult['ok']) {
+                                return $respResult['result'];
+                            }
+                            $lastResponse = $respResult['response'] ?? $response;
+                            $attemptErrors[] = $this->extractHttpErrorInfo($provider->name, $currentModel, $lastResponse);
+                            continue;
+                        }
+
+                        if ($response->successful()) {
+                            $data = $response->json();
+                            $totalTokens = $data['usage']['total_tokens'] ?? 1000;
+                            $provider->increment('total_tokens_used', $totalTokens);
+                            $provider->update([
+                                'status' => 'active',
+                                'last_checked_at' => now(),
+                                'last_error' => null,
+                                'cooldown_until' => null,
+                            ]);
+
+                            return [
+                                'provider_used' => $provider->name,
+                                'model_used'    => $currentModel,
+                                'message'       => $data['choices'][0]['message'],
+                                'finish_reason' => $data['choices'][0]['finish_reason'] ?? 'stop',
+                                'usage'         => $data['usage'] ?? ['total_tokens' => $totalTokens],
+                            ];
+                        }
+
+                        $lastResponse = $response;
+                        $attemptErrors[] = $this->extractHttpErrorInfo($provider->name, $currentModel, $response);
+                    } catch (\Throwable $modelException) {
+                        $lastException = $modelException;
+                        $attemptErrors[] = $this->extractExceptionErrorInfo($provider->name, $currentModel, $modelException);
+                        continue;
                     }
                 }
+
+                if ($lastResponse) {
+                    $this->handleProviderFailure($provider, $lastResponse->status(), $lastResponse->body());
+                } elseif ($lastException) {
+                    $provider->update([
+                        'status' => 'active',
+                        'last_checked_at' => now(),
+                        'last_error' => substr($lastException->getMessage(), 0, 200),
+                    ]);
+                }
             } catch (\Throwable $e) {
+                $attemptErrors[] = $this->extractExceptionErrorInfo($provider->name, (string) $provider->model_id, $e);
                 $provider->update([
                     'status' => 'active',
                     'last_checked_at' => now(),
-                    'last_error' => $e->getMessage(),
+                    'last_error' => substr($e->getMessage(), 0, 200),
                 ]);
             }
         }
 
-        throw new Exception("Seluruh cadangan AI gagal merespons.");
+        throw new Exception($this->formatExhaustedErrorMessage($attemptErrors));
     }
 
     /**
-     * Lanjutkan conversation setelah tool execution — kirim function result kembali ke AI
-     * agar AI bisa mengambil tindakan berikutnya (misalnya patch_file setelah save_uploaded_image).
+     * Lanjutkan conversation setelah tool execution — kirim function result kembali ke AI.
      */
     public function chatWithToolResults(
         array $messages,
@@ -295,6 +224,9 @@ class MultiAiRouterService
         array $toolResults,
         array $attachments = []
     ): array {
+        @set_time_limit(0);
+        @ini_set('max_execution_time', '0');
+
         $providers = AiProvider::where(function ($q) {
                 $q->where('status', 'active')
                   ->orWhere(function ($q2) {
@@ -311,50 +243,76 @@ class MultiAiRouterService
             ->get();
 
         if ($providers->isEmpty()) {
-            throw new Exception("Seluruh provider AI sedang tidak aktif.");
+            throw new Exception('Seluruh provider AI sedang nonaktif atau belum memiliki API Key.');
         }
+
+        $attemptErrors = [];
+        $sanitizedPendingCalls = array_map(function ($tc) {
+            unset($tc['_gemini_part']);
+            return $tc;
+        }, $pendingToolCalls);
 
         foreach ($providers as $provider) {
             try {
                 $apiKey = $provider->decrypted_api_key;
-                if (empty($apiKey)) continue;
+                if (empty($apiKey)) {
+                    continue;
+                }
 
-                $isGemini = str_contains(strtolower($provider->base_url), 'generativelanguage.googleapis.com');
+                $isGemini = str_contains(strtolower((string) $provider->base_url), 'generativelanguage.googleapis.com');
                 $models = array_values(array_filter(array_map('trim', explode(',', (string) $provider->model_id))));
-                if (empty($models)) $models = [$provider->model_id];
+                if (empty($models)) {
+                    $models = [(string) $provider->model_id];
+                }
 
                 foreach ($models as $currentModel) {
                     try {
                         if ($isGemini) {
-                            // Bangun ulang contents dengan: system + history + tool_call + tool_result
                             $contents = [];
                             $sysParts = [];
+                            if (trim($systemPrompt) !== '') {
+                                $sysParts[] = ['text' => $systemPrompt];
+                            }
 
                             foreach ($messages as $msg) {
-                                if ($msg['role'] === 'system') {
-                                    $sysParts[] = ['text' => $msg['content']];
+                                $role = $msg['role'] ?? 'user';
+                                $text = (string) ($msg['content'] ?? '');
+                                if ($role === 'system') {
+                                    if (empty($sysParts) && trim($text) !== '') {
+                                        $sysParts[] = ['text' => $text];
+                                    }
+                                    continue;
+                                }
+                                $geminiRole = $role === 'user' ? 'user' : 'model';
+                                $lastIdx = count($contents) - 1;
+                                if ($lastIdx >= 0 && ($contents[$lastIdx]['role'] ?? '') === $geminiRole) {
+                                    $contents[$lastIdx]['parts'][] = ['text' => $text];
                                 } else {
                                     $contents[] = [
-                                        'role' => $msg['role'] === 'user' ? 'user' : 'model',
-                                        'parts' => [['text' => $msg['content']]],
+                                        'role' => $geminiRole,
+                                        'parts' => [['text' => $text]],
                                     ];
                                 }
                             }
 
-                            // Tambahkan giliran AI yang panggil tool (function call)
+                            // Tambahkan giliran model yang memanggil tool (pertahankan thoughtSignature jika ada)
                             $modelParts = [];
                             foreach ($pendingToolCalls as $tc) {
+                                if (!empty($tc['_gemini_part']) && is_array($tc['_gemini_part'])) {
+                                    $modelParts[] = $tc['_gemini_part'];
+                                    continue;
+                                }
                                 $fnName = $tc['function']['name'] ?? '';
                                 $fnArgs = is_string($tc['function']['arguments'] ?? '')
-                                    ? json_decode($tc['function']['arguments'], true)
+                                    ? (json_decode($tc['function']['arguments'], true) ?? [])
                                     : ($tc['function']['arguments'] ?? []);
-                                $modelParts[] = ['functionCall' => ['name' => $fnName, 'args' => $fnArgs]];
+                                $modelParts[] = ['functionCall' => ['name' => $fnName, 'args' => empty($fnArgs) ? new \stdClass() : $fnArgs]];
                             }
                             if (!empty($modelParts)) {
                                 $contents[] = ['role' => 'model', 'parts' => $modelParts];
                             }
 
-                            // Tambahkan hasil eksekusi tool (function response)
+                            // Gemini v1beta mewajibkan functionResponse dikirim pada turn ber-role 'user'
                             $userToolParts = [];
                             foreach ($toolResults as $tr) {
                                 $userToolParts[] = [
@@ -368,87 +326,50 @@ class MultiAiRouterService
                                 ];
                             }
                             if (!empty($userToolParts)) {
-                                $contents[] = ['role' => 'function', 'parts' => $userToolParts];
+                                $contents[] = ['role' => 'user', 'parts' => $userToolParts];
                             }
 
                             $nativeEndpoint = "https://generativelanguage.googleapis.com/v1beta/models/{$currentModel}:generateContent?key=" . urlencode($apiKey);
 
                             $geminiPayload = [
                                 'contents' => $contents,
-                                'generationConfig' => ['temperature' => 0.2, 'maxOutputTokens' => 16384],
+                                'generationConfig' => ['temperature' => 0.2, 'maxOutputTokens' => 65536],
                             ];
                             if (!empty($sysParts)) {
                                 $geminiPayload['systemInstruction'] = ['parts' => $sysParts];
                             }
                             if (!empty($tools)) {
                                 $geminiPayload['tools'] = [[
-                                    'functionDeclarations' => array_map(function ($tool) {
-                                        return [
-                                            'name' => $tool['name'],
-                                            'description' => $tool['description'],
-                                            'parameters' => [
-                                                'type' => 'OBJECT',
-                                                'properties' => array_map(function ($prop) {
-                                                    $pArray = (array) $prop;
-                                                    return ['type' => strtoupper($pArray['type'] ?? 'STRING'), 'description' => $pArray['description'] ?? ''];
-                                                }, (array) ($tool['input_schema']['properties'] ?? [])),
-                                                'required' => $tool['input_schema']['required'] ?? [],
-                                            ],
-                                        ];
-                                    }, $tools),
+                                    'functionDeclarations' => $this->buildGeminiFunctionDeclarations($tools),
                                 ]];
                             }
 
-                            $response = \Illuminate\Support\Facades\Http::withoutVerifying()
+                            $response = Http::withoutVerifying()
                                 ->withHeaders(['x-goog-api-key' => $apiKey])
                                 ->withOptions(['force_ip_resolve' => 'v4', 'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4, CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1]])
-                                ->timeout(180)
+                                ->timeout(300)
                                 ->post($nativeEndpoint, $geminiPayload);
 
                             if ($response->successful()) {
-                                $data = $response->json();
-                                $candidate = $data['candidates'][0] ?? null;
-                                if ($candidate) {
-                                    $parts = $candidate['content']['parts'] ?? [];
-                                    $text = '';
-                                    $extractedToolCalls = [];
-
-                                    foreach ($parts as $part) {
-                                        if (!empty($part['text'])) $text .= $part['text'];
-                                        if (!empty($part['functionCall'])) {
-                                            $fnName = $part['functionCall']['name'] ?? '';
-                                            $fnArgs = $part['functionCall']['args'] ?? [];
-                                            $extractedToolCalls[] = [
-                                                'id' => 'call_' . uniqid(),
-                                                'type' => 'function',
-                                                'function' => ['name' => $fnName, 'arguments' => json_encode($fnArgs)],
-                                            ];
-                                        }
-                                    }
-
-                                    if (!empty($text) || !empty($extractedToolCalls)) {
-                                        $totalTokens = $data['usageMetadata']['totalTokenCount'] ?? 500;
-                                        $provider->increment('total_tokens_used', $totalTokens);
-                                        $msgPayload = ['role' => 'assistant', 'content' => $text ?: ''];
-                                        if (!empty($extractedToolCalls)) $msgPayload['tool_calls'] = $extractedToolCalls;
-                                        return [
-                                            'provider_used' => $provider->name,
-                                            'model_used' => $currentModel,
-                                            'message' => $msgPayload,
-                                            'finish_reason' => !empty($extractedToolCalls) ? 'tool_calls' : 'stop',
-                                            'usage' => ['total_tokens' => $totalTokens],
-                                        ];
-                                    }
+                                $parsed = $this->parseGeminiCandidate($provider, $currentModel, $response->json());
+                                if ($parsed !== null) {
+                                    return $parsed;
+                                }
+                            } else {
+                                $errInfo = $this->extractHttpErrorInfo($provider->name, $currentModel, $response);
+                                $attemptErrors[] = $errInfo;
+                                if (in_array($errInfo['status'], [400, 401, 402, 403, 429, 503], true)) {
+                                    continue;
                                 }
                             }
                         }
 
-                        // Fallback ke endpoint format OpenAI kompatibel untuk tool results
+                        // Endpoint OpenAI kompatibel (termasuk /responses untuk Codex)
                         $openaiMessages = $messages;
                         $openaiMessages[] = [
                             'role' => 'assistant',
                             'content' => null,
-                            'tool_calls' => $pendingToolCalls,
+                            'tool_calls' => $sanitizedPendingCalls,
                         ];
                         foreach ($toolResults as $tr) {
                             $openaiMessages[] = [
@@ -458,24 +379,61 @@ class MultiAiRouterService
                             ];
                         }
 
-                        $normalizedBase = $this->normalizeBaseUrl($provider->base_url);
-                        $payload = $this->buildOpenAiChatPayload($currentModel, $openaiMessages, $tools);
+                        $normalizedBase = $this->normalizeBaseUrl((string) $provider->base_url);
 
+                        if ($this->isOpenAiResponsesOnlyModel($currentModel)) {
+                            $respResult = $this->callOpenAiResponsesEndpoint(
+                                $provider,
+                                $normalizedBase,
+                                $apiKey,
+                                $currentModel,
+                                $openaiMessages,
+                                $tools,
+                                $systemPrompt
+                            );
+                            if ($respResult['ok']) {
+                                return $respResult['result'];
+                            }
+                            if (!empty($respResult['response'])) {
+                                $attemptErrors[] = $this->extractHttpErrorInfo($provider->name, $currentModel, $respResult['response']);
+                            }
+                            continue;
+                        }
+
+                        $payload = $this->buildOpenAiChatPayload($currentModel, $openaiMessages, $tools);
                         $endpoint = rtrim($normalizedBase, '/') . '/chat/completions';
                         if ($isGemini) {
                             $endpoint .= (str_contains($endpoint, '?') ? '&' : '?') . 'key=' . urlencode($apiKey);
                         }
 
-                        $requestHttp = \Illuminate\Support\Facades\Http::withoutVerifying()
+                        $requestHttp = Http::withoutVerifying()
                             ->withOptions(['force_ip_resolve' => 'v4', 'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4]])
                             ->withToken($apiKey)
-                            ->timeout(180);
+                            ->timeout(300);
 
                         if ($isGemini) {
                             $requestHttp = $requestHttp->withHeaders(['x-goog-api-key' => $apiKey]);
                         }
 
                         $response = $requestHttp->post($endpoint, $payload);
+
+                        if (!$response->successful() && in_array($response->status(), [400, 404], true) && str_contains(strtolower($response->body()), 'v1/responses')) {
+                            $respResult = $this->callOpenAiResponsesEndpoint(
+                                $provider,
+                                $normalizedBase,
+                                $apiKey,
+                                $currentModel,
+                                $openaiMessages,
+                                $tools,
+                                $systemPrompt
+                            );
+                            if ($respResult['ok']) {
+                                return $respResult['result'];
+                            }
+                            $attemptErrors[] = $this->extractHttpErrorInfo($provider->name, $currentModel, $respResult['response'] ?? $response);
+                            continue;
+                        }
+
                         if ($response->successful()) {
                             $data = $response->json();
                             $choice = $data['choices'][0] ?? null;
@@ -490,17 +448,392 @@ class MultiAiRouterService
                                     'usage' => $data['usage'] ?? ['total_tokens' => $totalTokens],
                                 ];
                             }
+                        } else {
+                            $attemptErrors[] = $this->extractHttpErrorInfo($provider->name, $currentModel, $response);
                         }
                     } catch (\Throwable $e) {
+                        $attemptErrors[] = $this->extractExceptionErrorInfo($provider->name, $currentModel, $e);
                         continue;
                     }
                 }
             } catch (\Throwable $e) {
+                $attemptErrors[] = $this->extractExceptionErrorInfo($provider->name, (string) $provider->model_id, $e);
                 continue;
             }
         }
 
-        throw new Exception("Seluruh cadangan AI gagal merespons pada tool result round.");
+        throw new Exception($this->formatExhaustedErrorMessage($attemptErrors));
+    }
+
+    private function callGeminiNative(
+        AiProvider $provider,
+        string $apiKey,
+        string $currentModel,
+        array $formattedMessages,
+        array $tools,
+        array $attachments
+    ): array {
+        try {
+            $nativeEndpoint = "https://generativelanguage.googleapis.com/v1beta/models/{$currentModel}:generateContent?key=" . urlencode($apiKey);
+            $contents = [];
+            $sysParts = [];
+            $msgCount = count($formattedMessages);
+
+            foreach ($formattedMessages as $idx => $msg) {
+                if (($msg['role'] ?? '') === 'system') {
+                    $sysParts[] = ['text' => (string) ($msg['content'] ?? '')];
+                } else {
+                    $parts = [['text' => (string) ($msg['content'] ?? '')]];
+                    if (($msg['role'] ?? '') === 'user' && $idx === ($msgCount - 1) && !empty($attachments)) {
+                        foreach ($attachments as $att) {
+                            if (!empty($att['base64']) && !empty($att['mime_type']) && str_starts_with($att['mime_type'], 'image/')) {
+                                $parts[] = [
+                                    'inlineData' => [
+                                        'mimeType' => $att['mime_type'],
+                                        'data' => $att['base64'],
+                                    ],
+                                ];
+                            }
+                        }
+                    }
+
+                    $geminiRole = ($msg['role'] ?? '') === 'user' ? 'user' : 'model';
+                    $lastIdx = count($contents) - 1;
+                    if ($lastIdx >= 0 && ($contents[$lastIdx]['role'] ?? '') === $geminiRole) {
+                        $contents[$lastIdx]['parts'] = array_merge($contents[$lastIdx]['parts'], $parts);
+                    } else {
+                        $contents[] = [
+                            'role' => $geminiRole,
+                            'parts' => $parts,
+                        ];
+                    }
+                }
+            }
+
+            $geminiPayload = [
+                'contents' => $contents,
+                'generationConfig' => [
+                    'temperature' => 0.2,
+                    'maxOutputTokens' => 65536,
+                ],
+            ];
+            if (!empty($sysParts)) {
+                $geminiPayload['systemInstruction'] = ['parts' => $sysParts];
+            }
+            if (!empty($tools)) {
+                $geminiPayload['tools'] = [[
+                    'functionDeclarations' => $this->buildGeminiFunctionDeclarations($tools),
+                ]];
+            }
+
+            $response = Http::withoutVerifying()
+                ->withHeaders(['x-goog-api-key' => $apiKey])
+                ->withOptions([
+                    'force_ip_resolve' => 'v4',
+                    'curl' => [
+                        CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,
+                        CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
+                    ],
+                ])
+                ->timeout(300)
+                ->post($nativeEndpoint, $geminiPayload);
+
+            if ($response->successful()) {
+                $parsed = $this->parseGeminiCandidate($provider, $currentModel, $response->json());
+                if ($parsed !== null) {
+                    return ['ok' => true, 'result' => $parsed];
+                }
+            }
+
+            return ['ok' => false, 'response' => $response];
+        } catch (\Throwable $ne) {
+            return ['ok' => false, 'exception' => $ne];
+        }
+    }
+
+    private function parseGeminiCandidate(AiProvider $provider, string $currentModel, ?array $data): ?array
+    {
+        $candidate = $data['candidates'][0] ?? null;
+        if (!$candidate) {
+            return null;
+        }
+
+        $parts = $candidate['content']['parts'] ?? [];
+        $text = '';
+        $extractedToolCalls = [];
+
+        foreach ($parts as $part) {
+            if (!empty($part['text']) && empty($part['thought'])) {
+                $text .= $part['text'];
+            }
+            if (!empty($part['functionCall'])) {
+                $fnName = $part['functionCall']['name'] ?? '';
+                $fnArgs = $part['functionCall']['args'] ?? [];
+                $extractedToolCalls[] = [
+                    'id' => 'call_' . uniqid(),
+                    'type' => 'function',
+                    'function' => [
+                        'name' => $fnName,
+                        'arguments' => json_encode($fnArgs),
+                    ],
+                    '_gemini_part' => $part,
+                ];
+            }
+        }
+
+        if ($text === '' && empty($extractedToolCalls)) {
+            return null;
+        }
+
+        $totalTokens = $data['usageMetadata']['totalTokenCount'] ?? 1500;
+        $provider->increment('total_tokens_used', $totalTokens);
+        $provider->update([
+            'status' => 'active',
+            'last_checked_at' => now(),
+            'last_error' => null,
+            'cooldown_until' => null,
+        ]);
+
+        $msgPayload = [
+            'role' => 'assistant',
+            'content' => $text,
+        ];
+        if (!empty($extractedToolCalls)) {
+            $msgPayload['tool_calls'] = $extractedToolCalls;
+        }
+
+        return [
+            'provider_used' => $provider->name,
+            'model_used'    => $currentModel,
+            'message'       => $msgPayload,
+            'finish_reason' => !empty($extractedToolCalls) ? 'tool_calls' : 'stop',
+            'usage'         => ['total_tokens' => $totalTokens],
+        ];
+    }
+
+    private function buildGeminiFunctionDeclarations(array $tools): array
+    {
+        return array_map(function ($tool) {
+            return [
+                'name' => $tool['name'],
+                'description' => $tool['description'],
+                'parameters' => [
+                    'type' => 'OBJECT',
+                    'properties' => array_map(function ($prop) {
+                        $pArray = (array) $prop;
+                        return [
+                            'type' => strtoupper($pArray['type'] ?? 'STRING'),
+                            'description' => $pArray['description'] ?? '',
+                        ];
+                    }, (array) ($tool['input_schema']['properties'] ?? [])),
+                    'required' => $tool['input_schema']['required'] ?? [],
+                ],
+            ];
+        }, $tools);
+    }
+
+    private function callOpenAiResponsesEndpoint(
+        AiProvider $provider,
+        string $normalizedBase,
+        string $apiKey,
+        string $model,
+        array $messages,
+        array $tools = [],
+        string $systemPrompt = ''
+    ): array {
+        $inputItems = [];
+        $resolvedInstructions = trim($systemPrompt);
+
+        foreach ($messages as $m) {
+            $role = $m['role'] ?? 'user';
+            if ($role === 'system') {
+                if ($resolvedInstructions === '') {
+                    $resolvedInstructions = trim((string) ($m['content'] ?? ''));
+                }
+                continue;
+            }
+            if ($role === 'tool') {
+                $inputItems[] = [
+                    'type' => 'function_call_output',
+                    'call_id' => $m['tool_call_id'] ?? ('call_' . uniqid()),
+                    'output' => (string) ($m['content'] ?? ''),
+                ];
+                continue;
+            }
+            if ($role === 'assistant' && !empty($m['tool_calls']) && is_array($m['tool_calls'])) {
+                foreach ($m['tool_calls'] as $tc) {
+                    $inputItems[] = [
+                        'type' => 'function_call',
+                        'call_id' => $tc['id'] ?? ('call_' . uniqid()),
+                        'name' => $tc['function']['name'] ?? '',
+                        'arguments' => is_string($tc['function']['arguments'] ?? '')
+                            ? $tc['function']['arguments']
+                            : json_encode($tc['function']['arguments'] ?? []),
+                    ];
+                }
+                continue;
+            }
+            $inputItems[] = [
+                'role' => $role === 'assistant' ? 'assistant' : 'user',
+                'content' => (string) ($m['content'] ?? ''),
+            ];
+        }
+
+        $payload = [
+            'model' => $model,
+            'input' => $inputItems,
+            'max_output_tokens' => 32768,
+        ];
+        if ($resolvedInstructions !== '') {
+            $payload['instructions'] = $resolvedInstructions;
+        }
+        if (!empty($tools)) {
+            $payload['tools'] = array_map(fn($t) => [
+                'type' => 'function',
+                'name' => $t['name'],
+                'description' => $t['description'],
+                'parameters' => $t['input_schema'],
+            ], $tools);
+            $payload['tool_choice'] = 'auto';
+        }
+
+        $endpoint = rtrim($normalizedBase, '/') . '/responses';
+        $response = Http::withoutVerifying()
+            ->withOptions([
+                'force_ip_resolve' => 'v4',
+                'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
+            ])
+            ->withToken($apiKey)
+            ->timeout(300)
+            ->post($endpoint, $payload);
+
+        if (!$response->successful()) {
+            return ['ok' => false, 'response' => $response];
+        }
+
+        $data = $response->json();
+        $text = '';
+        $extractedToolCalls = [];
+
+        foreach ($data['output'] ?? [] as $item) {
+            $type = $item['type'] ?? '';
+            if ($type === 'message') {
+                foreach ($item['content'] ?? [] as $part) {
+                    if (in_array($part['type'] ?? '', ['output_text', 'text'], true) && !empty($part['text'])) {
+                        $text .= $part['text'];
+                    }
+                }
+            } elseif ($type === 'function_call') {
+                $extractedToolCalls[] = [
+                    'id' => $item['call_id'] ?? $item['id'] ?? ('call_' . uniqid()),
+                    'type' => 'function',
+                    'function' => [
+                        'name' => $item['name'] ?? '',
+                        'arguments' => is_string($item['arguments'] ?? '')
+                            ? $item['arguments']
+                            : json_encode($item['arguments'] ?? []),
+                    ],
+                ];
+            }
+        }
+
+        if ($text === '' && !empty($data['output_text'])) {
+            $text = (string) $data['output_text'];
+        }
+
+        $totalTokens = $data['usage']['total_tokens'] ?? 1000;
+        $provider->increment('total_tokens_used', $totalTokens);
+        $provider->update([
+            'status' => 'active',
+            'last_checked_at' => now(),
+            'last_error' => null,
+            'cooldown_until' => null,
+        ]);
+
+        $msgPayload = [
+            'role' => 'assistant',
+            'content' => $text,
+        ];
+        if (!empty($extractedToolCalls)) {
+            $msgPayload['tool_calls'] = $extractedToolCalls;
+        }
+
+        return [
+            'ok' => true,
+            'result' => [
+                'provider_used' => $provider->name,
+                'model_used'    => $model,
+                'message'       => $msgPayload,
+                'finish_reason' => !empty($extractedToolCalls) ? 'tool_calls' : 'stop',
+                'usage'         => ['total_tokens' => $totalTokens],
+            ],
+        ];
+    }
+
+    private function extractHttpErrorInfo(string $providerName, string $model, Response $response): array
+    {
+        $status = $response->status();
+        $jsonMsg = trim((string) ($response->json('error.message') ?? ''));
+        $snippet = $jsonMsg !== '' ? $jsonMsg : trim(substr(strip_tags($response->body()), 0, 220));
+
+        return [
+            'provider' => $providerName,
+            'model' => $model,
+            'status' => $status,
+            'message' => $snippet,
+        ];
+    }
+
+    private function extractExceptionErrorInfo(string $providerName, string $model, \Throwable $e): array
+    {
+        return [
+            'provider' => $providerName,
+            'model' => $model,
+            'status' => 0,
+            'message' => trim($e->getMessage()),
+        ];
+    }
+
+    private function formatExhaustedErrorMessage(array $attemptErrors): string
+    {
+        if (empty($attemptErrors)) {
+            return 'Seluruh provider dan model AI tidak merespons. Silakan periksa konfigurasi AI Provider di panel admin.';
+        }
+
+        $statuses = array_column($attemptErrors, 'status');
+        $combined = strtolower(implode(' | ', array_column($attemptErrors, 'message')));
+
+        $summaryParts = [];
+        foreach (array_slice($attemptErrors, 0, 3) as $err) {
+            $code = $err['status'] > 0 ? "HTTP {$err['status']}" : 'Koneksi/Timeout';
+            $detail = substr($err['message'], 0, 120);
+            $summaryParts[] = "{$err['provider']} ({$err['model']} - {$code}: {$detail})";
+        }
+        $detailText = implode('; ', $summaryParts);
+
+        if (str_contains($combined, 'insufficient_quota') || str_contains($combined, 'billing') || in_array(402, $statuses, true)) {
+            return "Kuota atau saldo API model AI sudah habis (HTTP 429/402). Silakan hubungi administrator untuk mengisi ulang saldo API atau beralih ke model lain. Rincian: {$detailText}";
+        }
+        if (in_array(429, $statuses, true) || str_contains($combined, 'rate limit') || str_contains($combined, 'quota')) {
+            return "Batas permintaan (Rate Limit / Kuota) model AI sedang penuh (HTTP 429). Silakan tunggu beberapa saat lalu coba lagi. Rincian: {$detailText}";
+        }
+        if (in_array(503, $statuses, true) || str_contains($combined, 'high demand') || str_contains($combined, 'overloaded') || str_contains($combined, 'unavailable')) {
+            return "Model AI saat ini sedang sibuk atau antrean server penuh (HTTP 503). Silakan coba beberapa saat lagi. Rincian: {$detailText}";
+        }
+        if (str_contains($combined, 'timed out') || str_contains($combined, 'curl error 28') || str_contains($combined, 'timeout')) {
+            return "Waktu tunggu respons dari server model AI habis (timeout). Model AI sedang memproses antrean panjang atau koneksi menuju server AI melambat. Silakan coba lagi. Rincian: {$detailText}";
+        }
+        if (in_array(401, $statuses, true) || in_array(403, $statuses, true) || str_contains($combined, 'api key') || str_contains($combined, 'api_key_invalid')) {
+            return "Kunci API AI tidak valid atau ditolak oleh server penyedia (HTTP 401/403). Silakan periksa API Key di panel admin. Rincian: {$detailText}";
+        }
+        if (in_array(404, $statuses, true) || str_contains($combined, 'not found') || str_contains($combined, 'does not exist')) {
+            return "ID model AI tidak dikenali oleh penyedia (HTTP 404). Silakan periksa atau tarik daftar model live di panel admin. Rincian: {$detailText}";
+        }
+        if (str_contains($combined, 'curl error 6') || str_contains($combined, 'curl error 7') || str_contains($combined, 'could not resolve') || str_contains($combined, 'connection refused')) {
+            return "Koneksi server ke penyedia AI terputus. Silakan periksa koneksi jaringan lalu coba kembali. Rincian: {$detailText}";
+        }
+
+        return "Permintaan ke model AI gagal diproses: {$detailText}";
     }
 
     private function handleProviderFailure(AiProvider $provider, int $status, string $body): void
@@ -524,13 +857,18 @@ class MultiAiRouterService
             return;
         }
 
-        // Untuk 503 (Server Beban Tinggi) atau 429 (Rate Limit): jangan blokir hingga bermenit-menit!
+        // Untuk 503 (Server Beban Tinggi) atau 429 (Rate Limit): jangan blokir hingga bermenit-menit
         $provider->update([
             'status' => 'rate_limited',
-            'cooldown_until' => now()->addSeconds(10), // Hanya jeda singkat 10 detik
+            'cooldown_until' => now()->addSeconds(10),
             'last_error' => "HTTP {$status}: " . substr($body, 0, 150),
             'last_checked_at' => now(),
         ]);
+    }
+
+    private function isOpenAiResponsesOnlyModel(string $model): bool
+    {
+        return str_contains(strtolower($model), 'codex');
     }
 
     private function normalizeBaseUrl(string $baseUrl): string
@@ -571,10 +909,10 @@ class MultiAiRouterService
         ];
 
         if ($isNewOrReasoning) {
-            $payload['max_completion_tokens'] = 16384;
+            $payload['max_completion_tokens'] = 32768;
         } else {
             $payload['temperature'] = 0.2;
-            $payload['max_tokens'] = 8192;
+            $payload['max_tokens'] = 16384;
         }
 
         if (!empty($tools)) {
@@ -597,4 +935,3 @@ class MultiAiRouterService
         ], $tools);
     }
 }
-

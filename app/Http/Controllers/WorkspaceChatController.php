@@ -78,6 +78,10 @@ class WorkspaceChatController extends Controller
         WorkspaceToolExecutor $toolExecutor,
         \App\Services\Ai\ProjectContextService $contextService
     ): JsonResponse {
+        @set_time_limit(0);
+        @ini_set('max_execution_time', '0');
+        @ini_set('memory_limit', '512M');
+
         $validated = $request->validate([
             'prompt' => 'required|string',
             'files' => 'nullable|array',
@@ -173,10 +177,19 @@ class WorkspaceChatController extends Controller
         try {
             $aiResponse = $aiRouter->chatWithFailover($history, $tools, $systemPrompt, $attachments);
         } catch (\Throwable $e) {
+            // Hapus pesan user yang gagal agar tidak mengotori konteks riwayat saat user mencoba ulang
+            $userMessage->delete();
+
+            $errMsg = $e->getMessage() ?: 'Model AI gagal merespons. Silakan coba kembali.';
+            $lower = strtolower($errMsg);
+            $statusCode = (str_contains($lower, 'kuota') || str_contains($lower, 'kunci api') || str_contains($lower, 'nonaktif') || str_contains($lower, 'tidak dikenali'))
+                ? 422
+                : 503;
+
             return response()->json([
                 'status' => 'error',
-                'message' => $e->getMessage(),
-            ], 422);
+                'message' => $errMsg,
+            ], $statusCode);
         }
 
         $tokensUsed = $aiResponse['usage']['total_tokens'] ?? 1000;
@@ -186,12 +199,11 @@ class WorkspaceChatController extends Controller
         $user->decrement('ai_credits', $creditsDeducted);
 
         // 4. Agentic Tool Execution Loop
-        // Jalankan tool calls, dan jika ada tool image (save_uploaded_image / generate_image),
-        // kirim hasilnya kembali ke AI agar bisa lanjut memasang gambar ke kode secara otomatis.
         $toolCalls = $aiResponse['message']['tool_calls'] ?? null;
         $toolExecutionResults = [];
         $allToolCalls = [];
         $finalAiText = $aiResponse['message']['content'] ?? '';
+        $continuationError = null;
 
         $maxRounds = 4; // Maksimal 4 putaran agentic (hindari infinite loop)
         $round = 0;
@@ -206,6 +218,10 @@ class WorkspaceChatController extends Controller
                 $rawArgs  = $call['function']['arguments'] ?? '{}';
                 $args     = is_string($rawArgs) ? (json_decode($rawArgs, true) ?? []) : $rawArgs;
 
+                if (in_array($funcName, ['write_file', 'patch_file'], true) && empty($args['relative_path']) && !empty($args['path'])) {
+                    $args['relative_path'] = $args['path'];
+                }
+
                 $execResult = $toolExecutor->executeToolCall($project, $funcName, $args);
 
                 $entry = [
@@ -215,11 +231,13 @@ class WorkspaceChatController extends Controller
                 ];
                 $toolExecutionResults[] = $entry;
                 $toolResultsThisRound[] = $entry;
-                $allToolCalls[] = $call;
+
+                $cleanCall = $call;
+                unset($cleanCall['_gemini_part']);
+                $allToolCalls[] = $cleanCall;
             }
 
             // Kirim hasil eksekusi tools kembali ke AI agar AI memproses langkah selanjutnya
-            // (misal patch_file ke seksi spesifik setelah generate_image, atau menghasilkan penjelasan akhir)
             try {
                 $continuationResponse = $aiRouter->chatWithToolResults(
                     array_merge(
@@ -243,6 +261,7 @@ class WorkspaceChatController extends Controller
                 $nextCalls = $continuationResponse['message']['tool_calls'] ?? null;
                 $toolCalls = (!empty($nextCalls) && is_array($nextCalls)) ? $nextCalls : null;
             } catch (\Throwable $e) {
+                $continuationError = $e->getMessage();
                 break;
             }
         }
@@ -434,15 +453,32 @@ class WorkspaceChatController extends Controller
         }
 
         if ($isGeneric) {
-            $replyContent = "Perubahan pada kode sumber dan tata letak telah berhasil diterapkan secara presisi sesuai permintaan Anda. Silakan lihat hasil terbarunya langsung pada jendela pratinjau di panel sebelah kanan.";
+            $writtenFiles = array_values(array_filter(array_map(fn($te) => $te['result']['file'] ?? null, $toolExecutionResults)));
+            if (!empty($writtenFiles)) {
+                $replyContent = 'Berkas berikut telah diperbarui langsung oleh AI: ' . implode(', ', array_unique($writtenFiles)) . '.';
+                if ($continuationError) {
+                    $replyContent .= "\n\nCatatan: Putaran lanjutan AI terhenti karena kendala model (" . $continuationError . ").";
+                }
+            } elseif ($continuationError) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => $continuationError,
+                ], 503);
+            } else {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Model AI mengembalikan respons kosong tanpa perubahan berkas atau penjelasan. Kemungkinan model sedang sibuk. Silakan coba kembali.',
+                ], 503);
+            }
         }
 
+        $providerLabel = ($aiResponse['provider_used'] ?? 'AI Provider') . (!empty($aiResponse['model_used']) ? ' (' . $aiResponse['model_used'] . ')' : '');
         $assistantMessage = ProjectMessage::create([
             'project_id' => $project->id,
             'role' => 'assistant',
             'content' => $replyContent,
             'tool_calls' => !empty($allToolCalls) ? $allToolCalls : null,
-            'provider_used' => $aiResponse['provider_used'] ?? 'Google Gemini Multi-Stack',
+            'provider_used' => $providerLabel,
             'tokens_used' => $tokensUsed,
             'credits_deducted' => $creditsDeducted,
         ]);

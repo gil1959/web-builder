@@ -252,8 +252,8 @@ class AiProviderController extends Controller
             ], 422);
         }
 
-        @set_time_limit(180);
-        @ini_set('max_execution_time', '180');
+        @set_time_limit(0);
+        @ini_set('max_execution_time', '0');
 
         $startTime = microtime(true);
 
@@ -279,25 +279,23 @@ class AiProviderController extends Controller
         $totalLatency = 0;
         $authError = null;
 
-        // Uji model dengan batas waktu 9 detik (memberi toleransi reasoning model saat antrean padat tanpa hang)
         foreach ($modelList as $index => $currModel) {
             $mStart = microtime(true);
             try {
                 $response = null;
-
                 $nativeException = null;
 
-                // 1. Jika Google Gemini, gunakan native generateContent API (direct pipeline tercepat dan paling stabil)
+                // 1. Jika Google Gemini, gunakan native generateContent API dengan thinkingBudget minimal agar cepat merespons ping
                 if ($isGemini) {
                     try {
                         $nativeUrl = "https://generativelanguage.googleapis.com/v1beta/models/{$currModel}:generateContent?key=" . urlencode($apiKey);
-                        $genConfig = ['maxOutputTokens' => 1];
-                        // Model modern Gemini 3.7 & 3.8 mendukung penyesuaian thinkingLevel ke 'low' agar respons kilat tanpa lag penalaran
-                        if (str_contains($currModel, '3.8') || str_contains($currModel, '3.7')) {
-                            $genConfig['thinkingConfig'] = ['thinkingLevel' => 'low'];
+                        $genConfig = ['maxOutputTokens' => 64];
+                        $lowerM = strtolower($currModel);
+                        if (!str_contains($lowerM, 'gemma') && (str_contains($lowerM, 'gemini-2.5') || str_contains($lowerM, 'gemini-3') || str_contains($lowerM, 'gemini-4'))) {
+                            $genConfig['thinkingConfig'] = ['thinkingBudget' => 128];
                         }
 
-                        $response = Http::withoutVerifying()
+                        $geminiHttp = Http::withoutVerifying()
                             ->withHeaders([
                                 'Content-Type' => 'application/json',
                                 'x-goog-api-key' => $apiKey,
@@ -309,20 +307,32 @@ class AiProviderController extends Controller
                                     CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
                                 ],
                             ])
-                            ->timeout(35)
-                            ->post($nativeUrl, [
+                            ->timeout(60);
+
+                        $response = $geminiHttp->post($nativeUrl, [
+                            'contents' => [
+                                ['parts' => [['text' => 'ping']]]
+                            ],
+                            'generationConfig' => $genConfig,
+                        ]);
+
+                        // Jika model Gemini tertentu menolak parameter thinkingConfig, ulangi sekali tanpa thinkingConfig
+                        if ($response->status() === 400 && isset($genConfig['thinkingConfig']) && str_contains(strtolower($response->body()), 'thinking')) {
+                            unset($genConfig['thinkingConfig']);
+                            $response = $geminiHttp->post($nativeUrl, [
                                 'contents' => [
                                     ['parts' => [['text' => 'ping']]]
                                 ],
                                 'generationConfig' => $genConfig,
                             ]);
+                        }
                     } catch (Throwable $e) {
                         $nativeException = $e;
                         $response = null;
                     }
                 }
 
-                // 2. Jika bukan Gemini atau native gagal karena koneksi jaringan murni, coba endpoint OpenAI kompatibel
+                // 2. Endpoint OpenAI / Kompatibel OpenAI (mendukung otomatis /chat/completions dan /responses untuk Codex)
                 if (!$isGemini && !$response) {
                     $reqHttp = Http::withoutVerifying()
                         ->withOptions([
@@ -330,21 +340,38 @@ class AiProviderController extends Controller
                             'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
                         ])
                         ->withToken($apiKey)
-                        ->timeout(25);
+                        ->timeout(45);
 
-                    $openAiPayload = [
-                        'model' => $currModel,
-                        'messages' => [
-                            ['role' => 'user', 'content' => 'ping']
-                        ],
-                    ];
-                    if ($this->usesCompletionTokensParam($currModel, $baseUrl)) {
-                        $openAiPayload['max_completion_tokens'] = 16;
+                    $responsesEndpoint = rtrim($baseUrl, '/') . '/responses';
+                    if (str_contains(strtolower($currModel), 'codex')) {
+                        $response = $reqHttp->post($responsesEndpoint, [
+                            'model' => $currModel,
+                            'input' => 'ping',
+                            'max_output_tokens' => 16,
+                        ]);
                     } else {
-                        $openAiPayload['max_tokens'] = 1;
-                    }
+                        $openAiPayload = [
+                            'model' => $currModel,
+                            'messages' => [
+                                ['role' => 'user', 'content' => 'ping']
+                            ],
+                        ];
+                        if ($this->usesCompletionTokensParam($currModel, $baseUrl)) {
+                            $openAiPayload['max_completion_tokens'] = 16;
+                        } else {
+                            $openAiPayload['max_tokens'] = 1;
+                        }
 
-                    $response = $reqHttp->post($endpointUrl, $openAiPayload);
+                        $response = $reqHttp->post($endpointUrl, $openAiPayload);
+
+                        if (!$response->successful() && in_array($response->status(), [400, 404], true) && str_contains(strtolower($response->body()), 'v1/responses')) {
+                            $response = $reqHttp->post($responsesEndpoint, [
+                                'model' => $currModel,
+                                'input' => 'ping',
+                                'max_output_tokens' => 16,
+                            ]);
+                        }
+                    }
                 }
 
                 $mLat = (int) round((microtime(true) - $mStart) * 1000);
@@ -365,12 +392,18 @@ class AiProviderController extends Controller
                     $lowerBody = strtolower($body);
                     $apiErrMsg = trim((string) ($response->json('error.message') ?? ''));
 
-                    if ($httpStatus === 503 || str_contains($lowerBody, 'high demand') || str_contains($lowerBody, 'spikes in demand') || str_contains($lowerBody, 'unavailable')) {
-                        $mMsg = 'Server Sibuk / Beban Tinggi Sementara (HTTP 503)';
+                    if ($httpStatus === 503 || str_contains($lowerBody, 'high demand') || str_contains($lowerBody, 'spikes in demand') || str_contains($lowerBody, 'unavailable') || str_contains($lowerBody, 'overloaded')) {
+                        $mMsg = $apiErrMsg !== ''
+                            ? "Model AI Sedang Sibuk / Antrean Penuh (HTTP {$httpStatus}): {$apiErrMsg}"
+                            : "Model AI Sedang Sibuk / Antrean Penuh (HTTP {$httpStatus})";
                     } elseif ($httpStatus === 429) {
-                        $mMsg = 'Limit Frekuensi / Kuota Terlampaui (HTTP 429)';
+                        $isBillingExhausted = str_contains($lowerBody, 'insufficient_quota') || str_contains($lowerBody, 'billing') || str_contains($lowerBody, 'credit');
+                        $prefix429 = $isBillingExhausted
+                            ? 'Kuota / Saldo Billing API Habis (HTTP 429)'
+                            : 'Limit Frekuensi / Rate Limit (HTTP 429)';
+                        $mMsg = $apiErrMsg !== '' ? "{$prefix429}: {$apiErrMsg}" : $prefix429;
                     } elseif ($httpStatus === 401 || $httpStatus === 403 || ($httpStatus === 400 && (str_contains($lowerBody, 'api key') || str_contains($lowerBody, 'api_key_invalid')))) {
-                        $mMsg = 'Kunci API Tidak Valid / Ditolak';
+                        $mMsg = $apiErrMsg !== '' ? "Kunci API Tidak Valid / Ditolak: {$apiErrMsg}" : 'Kunci API Tidak Valid / Ditolak';
                         $authError = "Kunci API tidak valid atau belum diaktifkan (HTTP {$httpStatus}).";
                     } elseif ($httpStatus === 404 || str_contains($lowerBody, 'not found') || str_contains($lowerBody, 'does not exist')) {
                         $mMsg = $apiErrMsg !== ''
@@ -391,9 +424,9 @@ class AiProviderController extends Controller
                         'message' => $mMsg,
                     ];
                 } else {
-                    $errText = $nativeException ? $nativeException->getMessage() : 'Gagal menghubungi server';
+                    $errText = $nativeException ? $nativeException->getMessage() : 'Gagal menghubungi server AI';
                     $isTimeout = str_contains(strtolower($errText), 'timed out') || str_contains($errText, '28');
-                    $mMsg = $isTimeout ? "Server Google Sibuk / Antrean Penuh (>{$mLat}ms)" : $errText;
+                    $mMsg = $isTimeout ? "Timeout menunggu respons server AI (>{$mLat}ms). Model sedang lambat atau antrean penuh." : $errText;
                     $testedModels[] = [
                         'model' => $currModel,
                         'is_primary' => $index === 0,
@@ -406,7 +439,7 @@ class AiProviderController extends Controller
                 $mLat = (int) round((microtime(true) - $mStart) * 1000);
                 $errText = $e->getMessage();
                 $isTimeout = str_contains(strtolower($errText), 'timed out') || str_contains($errText, '28');
-                $mMsg = $isTimeout ? "Server Google Sibuk / Antrean Penuh (>{$mLat}ms)" : $errText;
+                $mMsg = $isTimeout ? "Timeout menunggu respons server AI (>{$mLat}ms). Model sedang lambat atau antrean penuh." : $errText;
                 $testedModels[] = [
                     'model' => $currModel,
                     'is_primary' => $index === 0,

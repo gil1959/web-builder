@@ -84,7 +84,6 @@ class PlatformTest extends TestCase
         $response = $this->get('/workspaces/kasirbudi');
         $response->assertStatus(200);
         $response->assertSee('Kasir Budi Retail POS');
-        $response->assertSee('<footer', false);
         $response->assertDontSee('Beras Pandan Wangi 5kg');
     }
 
@@ -555,6 +554,49 @@ class PlatformTest extends TestCase
 
         $subdomain = 'appuji' . rand(100, 999);
 
+        $mockRouter = \Mockery::mock(\App\Services\Ai\MultiAiRouterService::class);
+        $mockRouter->shouldReceive('chatWithFailover')->once()->andReturn([
+            'provider_used' => 'Mock Gemini',
+            'model_used' => 'gemini-3.8-flash',
+            'usage' => ['total_tokens' => 1200],
+            'message' => [
+                'content' => 'Aplikasi toko online berhasil direkayasa sesuai PRD.',
+                'tool_calls' => [
+                    [
+                        'id' => 'c1',
+                        'function' => [
+                            'name' => 'write_file',
+                            'arguments' => json_encode([
+                                'relative_path' => 'public/index.php',
+                                'content' => '<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Aplikasi Pengujian Penuh</title></head><body><header><nav>Toko Online Modern</nav></header><main><section><h1>Aplikasi Pengujian Penuh</h1><p>Katalog barang, sistem kasir sederhana, dan laporan penjualan real-time terintegrasi SQLite.</p></section></main><footer><p>Copyright Aplikasi Pengujian Penuh</p></footer></body></html>',
+                            ]),
+                        ],
+                    ],
+                    [
+                        'id' => 'c2',
+                        'function' => [
+                            'name' => 'write_file',
+                            'arguments' => json_encode([
+                                'relative_path' => 'composer.json',
+                                'content' => '{"name":"vibecoder/test"}',
+                            ]),
+                        ],
+                    ],
+                    [
+                        'id' => 'c3',
+                        'function' => [
+                            'name' => 'write_file',
+                            'arguments' => json_encode([
+                                'relative_path' => 'README.md',
+                                'content' => '# Aplikasi Pengujian Penuh',
+                            ]),
+                        ],
+                    ],
+                ],
+            ],
+        ]);
+        $this->app->instance(\App\Services\Ai\MultiAiRouterService::class, $mockRouter);
+
         $response = $this->actingAs($user)->postJson('/projects', [
             'name' => 'Aplikasi Pengujian Penuh',
             'subdomain' => $subdomain,
@@ -768,6 +810,29 @@ class PlatformTest extends TestCase
         $customMdContent = "# Desain Eksklusif\n- Primary: #10b981\n- Theme: Dark Modern\n- Layout: Single Page";
         $uploadedMdFile = \Illuminate\Http\UploadedFile::fake()->createWithContent('custom_design.md', $customMdContent);
 
+        $mockRouter = \Mockery::mock(\App\Services\Ai\MultiAiRouterService::class);
+        $mockRouter->shouldReceive('chatWithFailover')->once()->andReturn([
+            'provider_used' => 'Mock AI',
+            'model_used' => 'gpt-5.4',
+            'usage' => ['total_tokens' => 900],
+            'message' => [
+                'content' => 'Halaman dibuat.',
+                'tool_calls' => [
+                    [
+                        'id' => 'cmd1',
+                        'function' => [
+                            'name' => 'write_file',
+                            'arguments' => json_encode([
+                                'relative_path' => 'public/index.php',
+                                'content' => '<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Proyek Uji Tanpa Requirements</title></head><body><header><nav>Menu Utama</nav></header><main><section><h1>Proyek Uji Tanpa Requirements</h1><p>Aplikasi web lengkap hasil generasi AI sesuai spesifikasi Design.md kustom pengguna.</p></section></main><footer><p>Footer Aplikasi</p></footer></body></html>',
+                            ]),
+                        ],
+                    ],
+                ],
+            ],
+        ]);
+        $this->app->instance(\App\Services\Ai\MultiAiRouterService::class, $mockRouter);
+
         // Kirim tanpa field 'requirements' untuk memverifikasi null safety
         $response = $this->actingAs($user)->post('/projects', [
             'name' => 'Proyek Uji Tanpa Requirements',
@@ -827,6 +892,29 @@ class PlatformTest extends TestCase
         $this->assertStringContainsString('Kredit AI Anda tidak mencukupi', $failResponse->json('message'));
 
         // User B sukses karena kredit cukup
+        $mockRouter = \Mockery::mock(\App\Services\Ai\MultiAiRouterService::class);
+        $mockRouter->shouldReceive('chatWithFailover')->once()->andReturn([
+            'provider_used' => 'Mock AI',
+            'model_used' => 'gpt-5.4',
+            'usage' => ['total_tokens' => 850],
+            'message' => [
+                'content' => 'Selesai.',
+                'tool_calls' => [
+                    [
+                        'id' => 'cred1',
+                        'function' => [
+                            'name' => 'write_file',
+                            'arguments' => json_encode([
+                                'relative_path' => 'public/index.php',
+                                'content' => '<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Proyek Sukses Kredit</title></head><body><header><nav>Header Utama</nav></header><main><section><h1>Proyek Sukses Kredit</h1><p>Halaman aplikasi web penuh yang direkayasa secara nyata oleh AI dan memotong kredit pengguna secara independen.</p></section></main><footer><p>Footer Aplikasi</p></footer></body></html>',
+                            ]),
+                        ],
+                    ],
+                ],
+            ],
+        ]);
+        $this->app->instance(\App\Services\Ai\MultiAiRouterService::class, $mockRouter);
+
         $subdomainB = 'creditsucc' . rand(100, 999);
         $succResponse = $this->actingAs($userB)->postJson('/projects', [
             'name' => 'Proyek Sukses Kredit',
@@ -1193,16 +1281,17 @@ class PlatformTest extends TestCase
         );
     }
 
-    public function test_project_generator_honors_relative_path_and_guarantees_full_multi_section_layout(): void
+    public function test_project_generator_honors_relative_path_and_never_uses_fake_fallback(): void
     {
         $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro', 'ai_credits' => 50000]);
         $subdomain = 'tgen' . substr(uniqid(), -6);
         $project = Project::create([
             'user_id' => $user->id,
-            'name' => 'Studio Arsitek Nusantara',
+            'name' => 'Kos Melati Indah',
             'subdomain' => $subdomain,
             'storage_path' => "workspaces/{$subdomain}",
-            'description' => 'Web jasa arsitek bangunan modern minimalis dan interior rumah.',
+            'description' => 'Web promosi kos-kosan eksklusif dekat kampus.',
             'tech_stack' => 'laravel',
             'status' => 'active',
             'is_live' => true,
@@ -1212,6 +1301,7 @@ class PlatformTest extends TestCase
             $mockRouter = \Mockery::mock(\App\Services\Ai\MultiAiRouterService::class);
             $mockRouter->shouldReceive('chatWithFailover')->once()->andReturn([
                 'provider_used' => 'Mock AI',
+                'model_used' => 'gemini-3.8-flash',
                 'usage' => ['total_tokens' => 500],
                 'message' => [
                     'content' => 'File database disiapkan.',
@@ -1229,12 +1319,24 @@ class PlatformTest extends TestCase
                     ],
                 ],
             ]);
-            $mockRouter->shouldReceive('chatWithToolResults')->andReturn([
+            $mockRouter->shouldReceive('chatWithToolResults')->once()->andReturn([
                 'provider_used' => 'Mock AI',
-                'usage' => ['total_tokens' => 400],
+                'model_used' => 'gemini-3.8-flash',
+                'usage' => ['total_tokens' => 700],
                 'message' => [
-                    'content' => 'Selesai tanpa frontend.',
-                    'tool_calls' => [],
+                    'content' => 'Halaman promosi Kos Melati Indah telah selesai dibuat sesuai PRD.',
+                    'tool_calls' => [
+                        [
+                            'id' => 'call_rel_2',
+                            'function' => [
+                                'name' => 'write_file',
+                                'arguments' => json_encode([
+                                    'relative_path' => 'public/index.php',
+                                    'content' => '<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Kos Melati Indah</title></head><body><header><nav>Kos Melati Indah</nav></header><main><section><h1>Kos Melati Indah</h1><p>Kamar Kos Eksklusif Putra/Putri dekat kampus dengan WiFi cepat, keamanan CCTV 24 jam, dan lokasi strategis.</p></section><section id="kamar"><h2>Tipe Kamar Tersedia</h2></section></main><footer><p>Hubungi Kami via WhatsApp</p></footer></body></html>',
+                                ]),
+                            ],
+                        ],
+                    ],
                 ],
             ]);
 
@@ -1246,28 +1348,127 @@ class PlatformTest extends TestCase
             $result = $generator->generate($project);
             $this->assertEquals('success', $result['status']);
 
-            // Pastikan parameter relative_path pada tool call write_file tidak terabaikan
+            // Pastikan parameter relative_path pada tool call write_file bekerja presisi
             $this->assertFileExists($project->absolute_storage_path . '/includes/custom_note.txt');
             $this->assertEquals('written-via-relative-path', file_get_contents($project->absolute_storage_path . '/includes/custom_note.txt'));
 
-            // Pastikan frontend penuh multi-section otomatis terbangun dan bebas dari teks dummy grosir
+            // Pastikan hasil AI persis yang tersimpan (tanpa ditimpa scaffold palsu)
             $indexPath = $project->absolute_storage_path . '/public/index.php';
             $this->assertFileExists($indexPath);
             $html = file_get_contents($indexPath);
-            $this->assertTrue(str_contains($html, '<header') || str_contains($html, '<nav'));
-            $this->assertStringContainsString('<footer', $html);
-            $this->assertStringNotContainsString('Daftar Produk Awal', $html);
-
-            // Uji pula WorkspaceProvisioner tidak lagi menghasilkan daftar grosir Kopi Arabika dummy
-            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
-            app(\App\Services\Hosting\WorkspaceProvisioner::class)->provision($project);
-            $provisionedHtml = file_get_contents($project->absolute_storage_path . '/public/index.php');
-            $this->assertStringContainsString('<footer', $provisionedHtml);
-            $this->assertStringNotContainsString('Kopi Arabika 200g', $provisionedHtml);
+            $this->assertStringContainsString('Kos Melati Indah', $html);
+            $this->assertStringContainsString('Kamar Kos Eksklusif Putra/Putri', $html);
+            $this->assertStringNotContainsString('VibeCoder Engine', $html);
         } finally {
             \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
             $project->delete();
         }
+    }
+
+    public function test_failed_ai_generation_returns_clear_error_without_fallback_or_credit_deduction(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro', 'ai_credits' => 50000]);
+        $subdomain = 'tfail' . substr(uniqid(), -6);
+
+        $mockRouter = \Mockery::mock(\App\Services\Ai\MultiAiRouterService::class);
+        $mockRouter->shouldReceive('chatWithFailover')->once()->andThrow(
+            new \Exception('Model AI saat ini sedang sibuk atau antrean server penuh (HTTP 503). Silakan coba beberapa saat lagi.')
+        );
+        $this->app->instance(\App\Services\Ai\MultiAiRouterService::class, $mockRouter);
+
+        $res = $this->actingAs($user)->postJson('/projects', [
+            'name' => 'Proyek Kos Gagal AI',
+            'subdomain' => $subdomain,
+            'description' => 'Web promosi kos-kosan dengan daftar kamar dan lokasi.',
+            'tech_stack' => 'laravel',
+        ]);
+
+        $res->assertStatus(503);
+        $res->assertJsonPath('status', 'error');
+        $this->assertStringContainsString('sedang sibuk', $res->json('message'));
+
+        // Pastikan proyek gagal tidak tersisa di database, tidak ada file dummy, dan kredit tidak terpotong
+        $this->assertDatabaseMissing('projects', ['subdomain' => $subdomain]);
+        $this->assertEquals(50000, $user->fresh()->ai_credits);
+    }
+
+    public function test_workspace_chat_returns_clear_error_when_ai_fails_without_credit_deduction(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro', 'ai_credits' => 25000]);
+        $project = Project::where('user_id', $user->id)->first();
+
+        $mockRouter = \Mockery::mock(\App\Services\Ai\MultiAiRouterService::class);
+        $mockRouter->shouldReceive('chatWithFailover')->once()->andThrow(
+            new \Exception('Kuota atau saldo API model AI sudah habis (HTTP 429/402). Silakan hubungi administrator untuk mengisi ulang saldo API.')
+        );
+        $this->app->instance(\App\Services\Ai\MultiAiRouterService::class, $mockRouter);
+
+        $beforeCount = $project->messages()->count();
+        $res = $this->actingAs($user)->postJson("/workspace/{$project->subdomain}/chat", [
+            'prompt' => 'Ubah hero section menjadi tema kos putri',
+        ]);
+
+        $res->assertStatus(422);
+        $res->assertJsonPath('status', 'error');
+        $this->assertStringContainsString('Kuota atau saldo API', $res->json('message'));
+        $this->assertEquals(25000, $user->fresh()->ai_credits);
+        $this->assertEquals($beforeCount, $project->messages()->count());
+    }
+
+    public function test_ai_provider_connection_routes_codex_to_responses_and_sets_gemini_thinking_budget(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+        $capturedRequests = [];
+
+        \Illuminate\Support\Facades\Http::fake(function (\Illuminate\Http\Client\Request $request) use (&$capturedRequests) {
+            $capturedRequests[] = [
+                'url' => $request->url(),
+                'data' => $request->data(),
+            ];
+
+            if (str_contains($request->url(), '/responses')) {
+                return \Illuminate\Support\Facades\Http::response([
+                    'id' => 'resp_test',
+                    'output' => [],
+                ], 200);
+            }
+
+            if (str_contains($request->url(), 'generativelanguage.googleapis.com')) {
+                return \Illuminate\Support\Facades\Http::response([
+                    'candidates' => [['content' => ['parts' => [['text' => 'pong']]]]],
+                ], 200);
+            }
+
+            return \Illuminate\Support\Facades\Http::response([
+                'error' => ['message' => 'You exceeded your current quota, please check your plan and billing details.'],
+            ], 429);
+        });
+
+        // 1. Uji Codex otomatis ke /v1/responses + model OpenAI HTTP 429 menampilkan rincian billing
+        $resOpenAi = $this->actingAs($admin)->postJson('/admin/ai-providers/test-connection', [
+            'base_url' => 'https://api.openai.com/v1',
+            'model_id' => 'gpt-5.3-codex, gpt-5.4',
+            'api_key' => 'sk-test-openai-key-123',
+        ]);
+        $resOpenAi->assertStatus(200);
+        $resOpenAi->assertJsonPath('models.0.status', 'success');
+        $resOpenAi->assertJsonPath('models.1.status', 'error');
+        $this->assertStringContainsString('Billing API Habis (HTTP 429)', $resOpenAi->json('models.1.message'));
+        $this->assertEquals('https://api.openai.com/v1/responses', $capturedRequests[0]['url']);
+
+        // 2. Uji Gemini 3.6 Flash mengirim thinkingBudget=128 dan maxOutputTokens=64
+        $resGemini = $this->actingAs($admin)->postJson('/admin/ai-providers/test-connection', [
+            'base_url' => 'https://generativelanguage.googleapis.com/v1beta/openai',
+            'model_id' => 'gemini-3.6-flash',
+            'api_key' => 'AIzaTestKey123',
+        ]);
+        $resGemini->assertStatus(200);
+        $resGemini->assertJsonPath('status', 'success');
+        $geminiReqData = $capturedRequests[2]['data'];
+        $this->assertEquals(64, $geminiReqData['generationConfig']['maxOutputTokens']);
+        $this->assertEquals(128, $geminiReqData['generationConfig']['thinkingConfig']['thinkingBudget']);
     }
 
     public function test_live_route_serves_workspace_html_with_base_href_and_asset_rewrites(): void

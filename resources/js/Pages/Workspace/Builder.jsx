@@ -296,6 +296,7 @@ export default function Builder({
                     'Content-Type': 'multipart/form-data',
                 },
                 withCredentials: true,
+                timeout: 0,
             });
 
             const data = res.data;
@@ -335,16 +336,29 @@ export default function Builder({
                 const errorMsg = {
                     id: Date.now() + 1,
                     role: 'assistant',
-                    content: data.message || 'Terjadi kendala saat memproses permintaan AI.',
+                    is_error: true,
+                    provider_used: 'Status Sistem AI',
+                    content: data.message || 'Model AI sedang sibuk atau mengalami kendala saat memproses permintaan Anda. Silakan coba kembali.',
                     created_at: new Date().toISOString(),
                 };
                 setMessages((prev) => [...prev, errorMsg]);
             }
         } catch (err) {
-            const errMsg = err.response?.data?.message || 'Koneksi ke server terputus. Silakan coba kembali.';
+            let errMsg = '';
+            if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+                errMsg = 'Koneksi internet Anda terputus. Periksa jaringan Anda lalu kirim ulang instruksi Anda.';
+            } else if (!err.response || err.code === 'ERR_NETWORK') {
+                errMsg = 'Koneksi internet Anda bermasalah atau terputus ke server. Pastikan koneksi internet aktif lalu coba kembali.';
+            } else if (err.response?.status === 502 || err.response?.status === 504) {
+                errMsg = `Server hosting memutus koneksi karena model AI membutuhkan waktu terlalu lama (HTTP ${err.response.status}). Silakan coba kembali.`;
+            } else {
+                errMsg = err.response?.data?.message || 'Model AI sedang sibuk atau gagal merespons permintaan Anda. Silakan coba kembali.';
+            }
             const errorMsg = {
                 id: Date.now() + 1,
                 role: 'assistant',
+                is_error: true,
+                provider_used: 'Notifikasi Error AI / Jaringan',
                 content: errMsg,
                 created_at: new Date().toISOString(),
             };
@@ -608,12 +622,12 @@ export default function Builder({
                                         </div>
                                     ) : (
                                         <div className="flex items-start space-x-2 w-full max-w-full min-w-0">
-                                            <div className="w-6 h-6 rounded-button bg-blue-50 text-honk-blue flex items-center justify-center flex-shrink-0 mt-0.5 border border-blue-100">
+                                            <div className={`w-6 h-6 rounded-button flex items-center justify-center flex-shrink-0 mt-0.5 border ${m.is_error ? 'bg-rose-50 text-rose-600 border-rose-200' : 'bg-blue-50 text-honk-blue border-blue-100'}`}>
                                                 <Bot className="w-3.5 h-3.5" />
                                             </div>
-                                            <div className="bg-white border border-slate-200/90 rounded-[14px] p-3.5 text-xs text-slate-800 leading-relaxed shadow-soft space-y-2.5 flex-1 min-w-0 max-w-full overflow-hidden break-words">
-                                                <div className="flex items-center justify-between pb-2 border-b border-slate-100 text-[10px] text-slate-500">
-                                                    <span className="font-semibold text-slate-700">
+                                            <div className={`${m.is_error ? 'bg-rose-50 border-rose-300 text-rose-900' : 'bg-white border-slate-200/90 text-slate-800'} border rounded-[14px] p-3.5 text-xs leading-relaxed shadow-soft space-y-2.5 flex-1 min-w-0 max-w-full overflow-hidden break-words`}>
+                                                <div className={`flex items-center justify-between pb-2 border-b text-[10px] ${m.is_error ? 'border-rose-200 text-rose-700' : 'border-slate-100 text-slate-500'}`}>
+                                                    <span className={`font-semibold ${m.is_error ? 'text-rose-800' : 'text-slate-700'}`}>
                                                         {m.provider_used ? `Penyedia: ${m.provider_used}` : 'Multi AI Router'}
                                                     </span>
                                                     {m.tokens_used && (
