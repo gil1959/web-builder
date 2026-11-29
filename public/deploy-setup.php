@@ -191,6 +191,76 @@ function purgeStaleBootstrapCache(string $corePath): array
 }
 
 /**
+ * Sinkronkan seluruh isi folder core/public (build/, index.php, .htaccess, uploads/, deploy-setup.php) ke folder publik aktif via PHP.
+ */
+function syncPublicFromCore(string $corePath, string $publicDir): array
+{
+    $srcBase = @realpath($corePath . '/public');
+    $destBase = @realpath($publicDir) ?: rtrim($publicDir, '/\\');
+
+    if (!$srcBase || !is_dir($srcBase)) {
+        return [false, 'Folder sumber public/ di core tidak ditemukan: ' . $corePath . '/public', ''];
+    }
+    if ($srcBase === $destBase) {
+        return [true, 'Folder core/public sama dengan folder publik saat ini, tidak perlu menyalin.', "Lokasi: {$destBase}"];
+    }
+
+    $copied = 0;
+    $errors = [];
+
+    // Bersihkan aset Vite lama di public_html/build/assets agar tidak menumpuk
+    $oldBuildAssets = $destBase . '/build/assets';
+    if (is_dir($oldBuildAssets)) {
+        $oldItems = @scandir($oldBuildAssets) ?: [];
+        foreach ($oldItems as $item) {
+            if ($item === '.' || $item === '..') {
+                continue;
+            }
+            $oldFile = $oldBuildAssets . '/' . $item;
+            if (is_file($oldFile)) {
+                @unlink($oldFile);
+            }
+        }
+    }
+
+    $copyRecursive = function (string $src, string $dst) use (&$copyRecursive, &$copied, &$errors): void {
+        if (!is_dir($dst) && !@mkdir($dst, 0755, true)) {
+            $errors[] = "Gagal membuat direktori: {$dst}";
+            return;
+        }
+        $items = @scandir($src);
+        if ($items === false) {
+            $errors[] = "Gagal membaca direktori: {$src}";
+            return;
+        }
+        foreach ($items as $item) {
+            if ($item === '.' || $item === '..' || $item === 'storage') {
+                continue;
+            }
+            $s = $src . '/' . $item;
+            $d = $dst . '/' . $item;
+            if (is_dir($s)) {
+                $copyRecursive($s, $d);
+            } elseif (is_file($s)) {
+                if (@copy($s, $d)) {
+                    $copied++;
+                } else {
+                    $errors[] = "Gagal menyalin: {$item}";
+                }
+            }
+        }
+    };
+
+    $copyRecursive($srcBase, $destBase);
+
+    if (!empty($errors)) {
+        return [false, "Sinkronisasi selesai dengan " . count($errors) . " kendala ({$copied} berkas tersalin).", implode("\n", $errors)];
+    }
+
+    return [true, "Berhasil menyalin {$copied} berkas dari core/public ke folder publik aktif.", "Sumber: {$srcBase}\nTujuan: {$destBase}"];
+}
+
+/**
  * Unduh composer-stable.phar dan jalankan composer install --no-dev lewat PHP tanpa terminal.
  */
 function installVendorViaComposer(string $corePath): array
@@ -467,6 +537,13 @@ if ($isAuthenticated && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['a
             $stepsLog = [];
             $overallOk = true;
 
+            // 0. Sinkronkan folder core/public ke public_html
+            [$okSync, $msgSync, $logSync] = syncPublicFromCore($corePath, __DIR__);
+            $stepsLog[] = "=== [0/5] Sinkronisasi Berkas Publik (public/ & build/) ===\nStatus: " . ($okSync ? 'OK' : 'GAGAL') . " - {$msgSync}\n{$logSync}";
+            if (!$okSync) {
+                $overallOk = false;
+            }
+
             // 1. Storage directories
             [$okStorage, $msgStorage, $logStorage] = prepareStorageDirectories($corePath);
             $stepsLog[] = "=== [1/5] Persiapan Direktori Storage & Cache ===\nStatus: " . ($okStorage ? 'OK' : 'GAGAL') . " - {$msgStorage}";
@@ -534,6 +611,37 @@ if ($isAuthenticated && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['a
                 ? 'Instalasi otomatis 1-klik selesai! Aplikasi siap diakses.'
                 : 'Instalasi 1-klik selesai dengan beberapa catatan/kendala. Periksa rincian log di bawah.';
             $actionLog = implode("\n\n", $stepsLog);
+            break;
+
+        case 'sync_public_from_core':
+            [$okSync, $msgSync, $logSync] = syncPublicFromCore($corePath, __DIR__);
+            $logs = ["=== [1/2] Sinkronisasi core/public -> folder publik ===", $msgSync, $logSync];
+            $overallOk = $okSync;
+
+            $purged = purgeStaleBootstrapCache($corePath);
+            if (!empty($purged)) {
+                $logs[] = implode("\n", $purged);
+            }
+
+            if (file_exists($corePath . '/vendor/autoload.php')) {
+                $cacheLogs = ["=== [2/2] Segarkan Cache Laravel Produksi ==="];
+                foreach (['optimize:clear', 'config:cache', 'route:cache', 'view:cache'] as $cmd) {
+                    [$okCmd, $outCmd] = runArtisanInProcess($corePath, $cmd);
+                    $cacheLogs[] = "[{$cmd}] " . ($okCmd ? 'OK' : 'GAGAL') . " - {$outCmd}";
+                    if (!$okCmd) {
+                        $overallOk = false;
+                    }
+                }
+                $logs[] = implode("\n", $cacheLogs);
+            } else {
+                $logs[] = "=== [2/2] Cache Laravel ===\nDilewati karena vendor/ belum terpasang.";
+            }
+
+            $actionOk = $overallOk;
+            $actionStatus = $overallOk
+                ? 'Sinkronisasi update terbaru dari Git ke folder publik & refresh cache berhasil!'
+                : 'Sinkronisasi selesai dengan beberapa catatan kendala.';
+            $actionLog = implode("\n\n", array_filter($logs));
             break;
 
         case 'extract_vendor_zip':
@@ -644,7 +752,7 @@ if ($isAuthenticated && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['a
 
         case 'cleanup_archives':
             $removed = [];
-            foreach ([$corePath . '/vendor.zip', __DIR__ . '/vendor.zip', $corePath . '/composer.phar'] as $f) {
+            foreach ([$corePath . '/vendor.zip', __DIR__ . '/vendor.zip', $corePath . '/composer.phar', $corePath . '/storage/framework/cache/composer/composer.phar'] as $f) {
                 if (is_file($f) && @unlink($f)) {
                     $removed[] = 'Dihapus: ' . $f;
                 }
@@ -667,7 +775,7 @@ $vendorReady = $corePath && file_exists($corePath . '/vendor/autoload.php');
 $envReady = $corePath && is_file($corePath . '/.env');
 $viteReady = is_file(__DIR__ . '/build/manifest.json');
 $vendorZipExists = ($corePath && is_file($corePath . '/vendor.zip')) || is_file(__DIR__ . '/vendor.zip');
-$composerPharExists = $corePath && is_file($corePath . '/composer.phar');
+$composerPharExists = $corePath && (is_file($corePath . '/storage/framework/cache/composer/composer.phar') || is_file($corePath . '/composer.phar'));
 ?>
 <!doctype html>
 <html lang="id">
@@ -912,6 +1020,20 @@ $composerPharExists = $corePath && is_file($corePath . '/composer.phar');
                 <input type="hidden" name="action" value="full_auto_install">
                 <div class="btn-row">
                     <button type="submit" class="btn btn-success">1-Klik Install Semua (Vendor + Storage + Symlink + Cache)</button>
+                </div>
+            </form>
+        </div>
+
+        <!-- PANEL SINKRONISASI UPDATE GIT TANPA RE-CLONE -->
+        <div class="card" style="border-color: rgba(59,130,246,0.45); background: linear-gradient(180deg, rgba(59,130,246,0.06), var(--card));">
+            <h2>Sinkronkan Update Git ke Folder Publik (Pengganti Deploy HEAD Commit cPanel)</h2>
+            <p class="sub">
+                Jika tombol <strong>Deploy HEAD Commit</strong> di cPanel terkunci setelah Anda klik <strong>Update from Remote</strong>, cukup gunakan tombol ini untuk menyalin langsung seluruh berkas <code>core/public/</code> (aset <code>build/</code>, <code>index.php</code>, <code>uploads/</code>, dll) ke folder publik Anda serta menyegarkan cache Laravel — tanpa re-clone!
+            </p>
+            <form method="post" onsubmit="this.querySelector('button').disabled=true; this.querySelector('button').textContent='Sedang menyinkronkan berkas & cache...';">
+                <input type="hidden" name="action" value="sync_public_from_core">
+                <div class="btn-row">
+                    <button type="submit" class="btn">Sinkronkan public/ ke public_html/ + Segarkan Cache</button>
                 </div>
             </form>
         </div>
