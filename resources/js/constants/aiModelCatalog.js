@@ -189,7 +189,7 @@ export const AI_MODELS_CATALOG = [
     {
         family: 'Cohere',
         key: 'cohere',
-        defaultBaseUrl: 'https://api.cohere.com/v2',
+        defaultBaseUrl: 'https://api.cohere.ai/compatibility/v1',
         models: [
             { id: 'command-r-plus', name: 'Command R+', tag: 'Flagship Enterprise RAG' },
             { id: 'command-r', name: 'Command R', tag: 'Cepat & Efisien' },

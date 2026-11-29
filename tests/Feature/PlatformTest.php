@@ -1614,7 +1614,7 @@ class PlatformTest extends TestCase
         $this->assertStringContainsString('Billing API Habis (HTTP 429)', $resOpenAi->json('models.1.message'));
         $this->assertEquals('https://api.openai.com/v1/responses', $capturedRequests[0]['url']);
 
-        // 2. Uji Gemini 3.6 Flash mengirim thinkingBudget=128 dan maxOutputTokens=64
+        // 2. Uji Gemini 3.6 Flash mengirim thinkingBudget=0 dan maxOutputTokens=64
         $resGemini = $this->actingAs($admin)->postJson('/admin/ai-providers/test-connection', [
             'base_url' => 'https://generativelanguage.googleapis.com/v1beta/openai',
             'model_id' => 'gemini-3.6-flash',
@@ -1624,7 +1624,126 @@ class PlatformTest extends TestCase
         $resGemini->assertJsonPath('status', 'success');
         $geminiReqData = $capturedRequests[2]['data'];
         $this->assertEquals(64, $geminiReqData['generationConfig']['maxOutputTokens']);
-        $this->assertEquals(128, $geminiReqData['generationConfig']['thinkingConfig']['thinkingBudget']);
+        $this->assertEquals(0, $geminiReqData['generationConfig']['thinkingConfig']['thinkingBudget']);
+    }
+
+    public function test_all_ai_providers_protocols_gemini_tools_anthropic_messages_deepseek_token_cap(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+        AiProvider::query()->update(['api_key' => '']);
+
+        $pGemini = AiProvider::create([
+            'name' => 'gemini_proto',
+            'model_id' => 'gemini-3.5-flash-lite',
+            'base_url' => 'https://generativelanguage.googleapis.com/v1beta/openai',
+            'api_key' => \Illuminate\Support\Facades\Crypt::encryptString('AIza-proto'),
+            'priority' => 1,
+            'status' => 'active',
+        ]);
+
+        try {
+            $captured = [];
+            \Illuminate\Support\Facades\Http::fake(function (\Illuminate\Http\Client\Request $request) use (&$captured) {
+                $captured[] = [
+                    'url' => $request->url(),
+                    'data' => $request->data(),
+                    'headers' => $request->headers(),
+                ];
+
+                if (str_contains($request->url(), 'generativelanguage.googleapis.com')) {
+                    return \Illuminate\Support\Facades\Http::response([
+                        'candidates' => [[
+                            'content' => ['parts' => [['text' => 'Gemini tool schema OK']]],
+                        ]],
+                    ], 200);
+                }
+
+                if (str_contains($request->url(), 'api.anthropic.com')) {
+                    return \Illuminate\Support\Facades\Http::response([
+                        'content' => [
+                            ['type' => 'text', 'text' => 'Claude siap'],
+                            ['type' => 'tool_use', 'id' => 'toolu_1', 'name' => 'write_file', 'input' => ['relative_path' => 'public/index.php', 'content' => '<h1>OK</h1>']],
+                        ],
+                        'usage' => ['input_tokens' => 100, 'output_tokens' => 50],
+                    ], 200);
+                }
+
+                if (str_contains($request->url(), 'api.deepseek.com')) {
+                    $maxTok = $request->data()['max_tokens'] ?? 0;
+                    if ($maxTok > 4096) {
+                        return \Illuminate\Support\Facades\Http::response([
+                            'error' => ['message' => 'Invalid max_tokens'],
+                        ], 400);
+                    }
+                    return \Illuminate\Support\Facades\Http::response([
+                        'choices' => [[
+                            'message' => ['role' => 'assistant', 'content' => 'DeepSeek OK'],
+                            'finish_reason' => 'stop',
+                        ]],
+                        'usage' => ['total_tokens' => 150],
+                    ], 200);
+                }
+
+                return \Illuminate\Support\Facades\Http::response([], 404);
+            });
+
+            $router = new \App\Services\Ai\MultiAiRouterService();
+            $tools = config('ai_agent.tools_schema');
+
+            // 1. Verifikasi Gemini menghilangkan parameters kosong pada verify_php_syntax agar tidak HTTP 400
+            $gRes = $router->chatWithFailover([['role' => 'user', 'content' => 'Halo Gemini']], $tools, 'System');
+            $this->assertEquals('Gemini tool schema OK', $gRes['message']['content']);
+            $decls = $captured[0]['data']['tools'][0]['functionDeclarations'];
+            $verifyDecl = collect($decls)->firstWhere('name', 'verify_php_syntax');
+            $writeDecl = collect($decls)->firstWhere('name', 'write_file');
+            $this->assertArrayNotHasKey('parameters', $verifyDecl);
+            $this->assertEquals('OBJECT', $writeDecl['parameters']['type']);
+
+            // 2. Verifikasi Anthropic menggunakan /v1/messages, header x-api-key, dan parse tool_use
+            $pGemini->update(['status' => 'down', 'api_key' => '']);
+            $pClaude = AiProvider::create([
+                'name' => 'claude_proto',
+                'model_id' => 'claude-sonnet-5-5',
+                'base_url' => 'https://api.anthropic.com/v1',
+                'api_key' => \Illuminate\Support\Facades\Crypt::encryptString('sk-ant-proto'),
+                'priority' => 2,
+                'status' => 'active',
+            ]);
+            $cRes = $router->chatWithFailover([['role' => 'user', 'content' => 'Halo Claude']], $tools, 'System');
+            $this->assertStringContainsString('/v1/messages', $captured[1]['url']);
+            $this->assertEquals('sk-ant-proto', $captured[1]['headers']['x-api-key'][0]);
+            $this->assertEquals('write_file', $cRes['message']['tool_calls'][0]['function']['name']);
+
+            // 3. Verifikasi Admin testConnection mendukung Anthropic /v1/messages
+            $resAntTest = $this->actingAs($admin)->postJson('/admin/ai-providers/test-connection', [
+                'base_url' => 'https://api.anthropic.com/v1',
+                'model_id' => 'claude-sonnet-5-5',
+                'api_key' => 'sk-ant-proto',
+            ]);
+            $resAntTest->assertStatus(200);
+            $resAntTest->assertJsonPath('status', 'success');
+
+            // 4. Verifikasi DeepSeek memakai max_tokens=8192 lalu auto-retry 4096 bila API menolak HTTP 400 max_tokens
+            $pClaude->delete();
+            $pDeep = AiProvider::create([
+                'name' => 'deepseek_proto',
+                'model_id' => 'deepseek-chat',
+                'base_url' => 'https://api.deepseek.com/v1',
+                'api_key' => \Illuminate\Support\Facades\Crypt::encryptString('sk-ds-proto'),
+                'priority' => 3,
+                'status' => 'active',
+            ]);
+            $dRes = $router->chatWithFailover([['role' => 'user', 'content' => 'Halo DeepSeek']], $tools, 'System');
+            $this->assertEquals('DeepSeek OK', $dRes['message']['content']);
+            $dsFirst = $captured[count($captured) - 2]['data'];
+            $dsSecond = $captured[count($captured) - 1]['data'];
+            $this->assertEquals(8192, $dsFirst['max_tokens']);
+            $this->assertEquals(4096, $dsSecond['max_tokens']);
+            $pDeep->delete();
+        } finally {
+            $pGemini->delete();
+            AiProvider::whereIn('name', ['claude_proto', 'deepseek_proto'])->delete();
+        }
     }
 
     public function test_live_route_serves_workspace_html_with_base_href_and_asset_rewrites(): void

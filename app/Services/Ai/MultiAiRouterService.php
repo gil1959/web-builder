@@ -58,6 +58,7 @@ class MultiAiRouterService
                 }
 
                 $isGemini = str_contains(strtolower((string) $provider->base_url), 'generativelanguage.googleapis.com');
+                $isAnthropic = str_contains(strtolower((string) $provider->base_url), 'api.anthropic.com');
                 $lastResponse = null;
                 $lastException = null;
                 $handledFailure = false;
@@ -68,7 +69,38 @@ class MultiAiRouterService
                     }
 
                     try {
-                        // 1. Google Gemini Native API
+                        // 1. Anthropic Claude Native API (/v1/messages)
+                        if ($isAnthropic) {
+                            $anthropicResult = $this->callAnthropicNative(
+                                $provider,
+                                $apiKey,
+                                $currentModel,
+                                $formattedMessages,
+                                $tools,
+                                $attachments
+                            );
+
+                            if ($anthropicResult['ok']) {
+                                return $anthropicResult['result'];
+                            }
+
+                            $lastResponse = $anthropicResult['response'] ?? null;
+                            $lastException = $anthropicResult['exception'] ?? null;
+
+                            if ($lastResponse) {
+                                $attemptErrors[] = $this->extractHttpErrorInfo($provider->name, $currentModel, $lastResponse);
+                                if ($this->isAccountLevelFailure($lastResponse->status(), $lastResponse->body())) {
+                                    $this->handleProviderFailure($provider, $lastResponse->status(), $lastResponse->body());
+                                    $handledFailure = true;
+                                    break;
+                                }
+                            } elseif ($lastException) {
+                                $attemptErrors[] = $this->extractExceptionErrorInfo($provider->name, $currentModel, $lastException);
+                            }
+                            continue;
+                        }
+
+                        // 2. Google Gemini Native API
                         if ($isGemini) {
                             $nativeResult = $this->callGeminiNative(
                                 $provider,
@@ -103,10 +135,10 @@ class MultiAiRouterService
                             }
                         }
 
-                        // 2. OpenAI / OpenAI-Compatible Endpoints (termasuk /responses untuk model Codex)
+                        // 3. OpenAI / OpenAI-Compatible Endpoints (termasuk /responses khusus Codex di api.openai.com)
                         $normalizedBase = $this->normalizeBaseUrl((string) $provider->base_url);
 
-                        if ($this->isOpenAiResponsesOnlyModel($currentModel)) {
+                        if ($this->isOpenAiResponsesOnlyModel($currentModel, $normalizedBase)) {
                             $respResult = $this->callOpenAiResponsesEndpoint(
                                 $provider,
                                 $normalizedBase,
@@ -131,7 +163,7 @@ class MultiAiRouterService
                             continue;
                         }
 
-                        $openAiPayload = $this->buildOpenAiChatPayload($currentModel, $formattedMessages, $tools);
+                        $openAiPayload = $this->buildOpenAiChatPayload($currentModel, $formattedMessages, $tools, $normalizedBase);
                         $endpoint = rtrim($normalizedBase, '/') . '/chat/completions';
                         if ($isGemini) {
                             $endpoint .= (str_contains($endpoint, '?') ? '&' : '?') . 'key=' . urlencode($apiKey);
@@ -147,6 +179,12 @@ class MultiAiRouterService
 
                         if ($isGemini) {
                             $requestHttp = $requestHttp->withHeaders(['x-goog-api-key' => $apiKey]);
+                        }
+                        if (str_contains(strtolower($normalizedBase), 'openrouter.ai')) {
+                            $requestHttp = $requestHttp->withHeaders([
+                                'HTTP-Referer' => config('app.url', 'https://app.sividev.com'),
+                                'X-Title' => config('app.name', 'VibeCoder PaaS'),
+                            ]);
                         }
 
                         $response = $requestHttp->post($endpoint, $openAiPayload);
@@ -173,6 +211,10 @@ class MultiAiRouterService
                                 break;
                             }
                             continue;
+                        }
+
+                        if ($response->status() === 400) {
+                            $response = $this->retryOpenAiCompatibleOn400($requestHttp, $endpoint, $openAiPayload, $response);
                         }
 
                         if ($response->successful()) {
@@ -266,6 +308,7 @@ class MultiAiRouterService
                 }
 
                 $isGemini = str_contains(strtolower((string) $provider->base_url), 'generativelanguage.googleapis.com');
+                $isAnthropic = str_contains(strtolower((string) $provider->base_url), 'api.anthropic.com');
                 $models = array_values(array_filter(array_map('trim', explode(',', (string) $provider->model_id))));
                 if (empty($models)) {
                     $models = [(string) $provider->model_id];
@@ -273,6 +316,35 @@ class MultiAiRouterService
 
                 foreach ($models as $currentModel) {
                     try {
+                        if ($isAnthropic) {
+                            $msgWithSystem = $messages;
+                            if (trim($systemPrompt) !== '') {
+                                array_unshift($msgWithSystem, ['role' => 'system', 'content' => $systemPrompt]);
+                            }
+                            $anthropicResult = $this->callAnthropicNative(
+                                $provider,
+                                $apiKey,
+                                $currentModel,
+                                $msgWithSystem,
+                                $tools,
+                                $attachments,
+                                $sanitizedPendingCalls,
+                                $toolResults
+                            );
+                            if ($anthropicResult['ok']) {
+                                return $anthropicResult['result'];
+                            }
+                            if (!empty($anthropicResult['response'])) {
+                                $respA = $anthropicResult['response'];
+                                $attemptErrors[] = $this->extractHttpErrorInfo($provider->name, $currentModel, $respA);
+                                if ($this->isAccountLevelFailure($respA->status(), $respA->body())) {
+                                    $this->handleProviderFailure($provider, $respA->status(), $respA->body());
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+
                         if ($isGemini) {
                             $contents = [];
                             $sysParts = [];
@@ -339,22 +411,32 @@ class MultiAiRouterService
 
                             $geminiPayload = [
                                 'contents' => $contents,
-                                'generationConfig' => ['temperature' => 0.2, 'maxOutputTokens' => 65536],
+                                'generationConfig' => [
+                                    'temperature' => 0.2,
+                                    'maxOutputTokens' => $this->resolveGeminiMaxOutputTokens($currentModel),
+                                ],
                             ];
                             if (!empty($sysParts)) {
                                 $geminiPayload['systemInstruction'] = ['parts' => $sysParts];
                             }
                             if (!empty($tools)) {
-                                $geminiPayload['tools'] = [[
-                                    'functionDeclarations' => $this->buildGeminiFunctionDeclarations($tools),
-                                ]];
+                                $decls = $this->buildGeminiFunctionDeclarations($tools);
+                                if (!empty($decls)) {
+                                    $geminiPayload['tools'] = [['functionDeclarations' => $decls]];
+                                }
                             }
 
-                            $response = Http::withoutVerifying()
+                            $geminiReq = Http::withoutVerifying()
                                 ->withHeaders(['x-goog-api-key' => $apiKey])
                                 ->withOptions(['force_ip_resolve' => 'v4', 'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4, CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1]])
-                                ->timeout(300)
-                                ->post($nativeEndpoint, $geminiPayload);
+                                ->timeout(300);
+
+                            $response = $geminiReq->post($nativeEndpoint, $geminiPayload);
+
+                            if ($response->status() === 400 && (str_contains(strtolower($response->body()), 'maxoutputtokens') || str_contains(strtolower($response->body()), 'max_output_tokens'))) {
+                                $geminiPayload['generationConfig']['maxOutputTokens'] = 8192;
+                                $response = $geminiReq->post($nativeEndpoint, $geminiPayload);
+                            }
 
                             if ($response->successful()) {
                                 $parsed = $this->parseGeminiCandidate($provider, $currentModel, $response->json());
@@ -391,7 +473,7 @@ class MultiAiRouterService
 
                         $normalizedBase = $this->normalizeBaseUrl((string) $provider->base_url);
 
-                        if ($this->isOpenAiResponsesOnlyModel($currentModel)) {
+                        if ($this->isOpenAiResponsesOnlyModel($currentModel, $normalizedBase)) {
                             $respResult = $this->callOpenAiResponsesEndpoint(
                                 $provider,
                                 $normalizedBase,
@@ -414,7 +496,7 @@ class MultiAiRouterService
                             continue;
                         }
 
-                        $payload = $this->buildOpenAiChatPayload($currentModel, $openaiMessages, $tools);
+                        $payload = $this->buildOpenAiChatPayload($currentModel, $openaiMessages, $tools, $normalizedBase);
                         $endpoint = rtrim($normalizedBase, '/') . '/chat/completions';
                         if ($isGemini) {
                             $endpoint .= (str_contains($endpoint, '?') ? '&' : '?') . 'key=' . urlencode($apiKey);
@@ -427,6 +509,12 @@ class MultiAiRouterService
 
                         if ($isGemini) {
                             $requestHttp = $requestHttp->withHeaders(['x-goog-api-key' => $apiKey]);
+                        }
+                        if (str_contains(strtolower($normalizedBase), 'openrouter.ai')) {
+                            $requestHttp = $requestHttp->withHeaders([
+                                'HTTP-Referer' => config('app.url', 'https://app.sividev.com'),
+                                'X-Title' => config('app.name', 'VibeCoder PaaS'),
+                            ]);
                         }
 
                         $response = $requestHttp->post($endpoint, $payload);
@@ -448,6 +536,10 @@ class MultiAiRouterService
                             continue;
                         }
 
+                        if ($response->status() === 400) {
+                            $response = $this->retryOpenAiCompatibleOn400($requestHttp, $endpoint, $payload, $response);
+                        }
+
                         if ($response->successful()) {
                             $data = $response->json();
                             $choice = $data['choices'][0] ?? null;
@@ -455,6 +547,7 @@ class MultiAiRouterService
                                 $totalTokens = $data['usage']['total_tokens'] ?? 500;
                                 $provider->increment('total_tokens_used', $totalTokens);
                                 return [
+                                    'provider_id' => $provider->id,
                                     'provider_used' => $provider->name,
                                     'model_used' => $currentModel,
                                     'message' => $choice['message'],
@@ -532,19 +625,20 @@ class MultiAiRouterService
                 'contents' => $contents,
                 'generationConfig' => [
                     'temperature' => 0.2,
-                    'maxOutputTokens' => 65536,
+                    'maxOutputTokens' => $this->resolveGeminiMaxOutputTokens($currentModel),
                 ],
             ];
             if (!empty($sysParts)) {
                 $geminiPayload['systemInstruction'] = ['parts' => $sysParts];
             }
             if (!empty($tools)) {
-                $geminiPayload['tools'] = [[
-                    'functionDeclarations' => $this->buildGeminiFunctionDeclarations($tools),
-                ]];
+                $decls = $this->buildGeminiFunctionDeclarations($tools);
+                if (!empty($decls)) {
+                    $geminiPayload['tools'] = [['functionDeclarations' => $decls]];
+                }
             }
 
-            $response = Http::withoutVerifying()
+            $geminiReq = Http::withoutVerifying()
                 ->withHeaders(['x-goog-api-key' => $apiKey])
                 ->withOptions([
                     'force_ip_resolve' => 'v4',
@@ -553,8 +647,14 @@ class MultiAiRouterService
                         CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
                     ],
                 ])
-                ->timeout(300)
-                ->post($nativeEndpoint, $geminiPayload);
+                ->timeout(300);
+
+            $response = $geminiReq->post($nativeEndpoint, $geminiPayload);
+
+            if ($response->status() === 400 && (str_contains(strtolower($response->body()), 'maxoutputtokens') || str_contains(strtolower($response->body()), 'max_output_tokens'))) {
+                $geminiPayload['generationConfig']['maxOutputTokens'] = 8192;
+                $response = $geminiReq->post($nativeEndpoint, $geminiPayload);
+            }
 
             if ($response->successful()) {
                 $parsed = $this->parseGeminiCandidate($provider, $currentModel, $response->json());
@@ -630,25 +730,255 @@ class MultiAiRouterService
         ];
     }
 
+    private function resolveGeminiMaxOutputTokens(string $model): int
+    {
+        $lower = strtolower($model);
+        if (str_contains($lower, 'flash-lite') || str_contains($lower, 'gemma')) {
+            return 16384;
+        }
+        return 32768;
+    }
+
     private function buildGeminiFunctionDeclarations(array $tools): array
     {
-        return array_map(function ($tool) {
-            return [
+        return array_values(array_map(function ($tool) {
+            $decl = [
                 'name' => $tool['name'],
-                'description' => $tool['description'],
-                'parameters' => [
+                'description' => $tool['description'] ?? '',
+            ];
+
+            $rawProps = (array) ($tool['input_schema']['properties'] ?? []);
+            if (!empty($rawProps)) {
+                $formattedProps = [];
+                foreach ($rawProps as $propName => $propVal) {
+                    $pArray = (array) $propVal;
+                    $entry = [
+                        'type' => strtoupper((string) ($pArray['type'] ?? 'STRING')),
+                    ];
+                    if (!empty($pArray['description'])) {
+                        $entry['description'] = (string) $pArray['description'];
+                    }
+                    $formattedProps[$propName] = $entry;
+                }
+
+                $params = [
                     'type' => 'OBJECT',
-                    'properties' => array_map(function ($prop) {
-                        $pArray = (array) $prop;
-                        return [
-                            'type' => strtoupper($pArray['type'] ?? 'STRING'),
-                            'description' => $pArray['description'] ?? '',
-                        ];
-                    }, (array) ($tool['input_schema']['properties'] ?? [])),
-                    'required' => $tool['input_schema']['required'] ?? [],
+                    'properties' => $formattedProps,
+                ];
+                $required = array_values(array_filter((array) ($tool['input_schema']['required'] ?? [])));
+                if (!empty($required)) {
+                    $params['required'] = $required;
+                }
+                $decl['parameters'] = $params;
+            }
+
+            return $decl;
+        }, $tools));
+    }
+
+    private function callAnthropicNative(
+        AiProvider $provider,
+        string $apiKey,
+        string $model,
+        array $messages,
+        array $tools = [],
+        array $attachments = [],
+        array $pendingToolCalls = [],
+        array $toolResults = []
+    ): array {
+        try {
+            $systemText = '';
+            $anthropicMessages = [];
+            $msgCount = count($messages);
+
+            foreach ($messages as $idx => $msg) {
+                $role = $msg['role'] ?? 'user';
+                $content = (string) ($msg['content'] ?? '');
+                if ($role === 'system') {
+                    $systemText .= ($systemText !== '' ? "\n\n" : '') . $content;
+                    continue;
+                }
+
+                $mappedRole = $role === 'user' ? 'user' : 'assistant';
+                if ($mappedRole === 'user' && $idx === ($msgCount - 1) && !empty($attachments) && empty($pendingToolCalls)) {
+                    $blocks = [['type' => 'text', 'text' => $content]];
+                    foreach ($attachments as $att) {
+                        if (!empty($att['base64']) && !empty($att['mime_type']) && str_starts_with($att['mime_type'], 'image/')) {
+                            $blocks[] = [
+                                'type' => 'image',
+                                'source' => [
+                                    'type' => 'base64',
+                                    'media_type' => $att['mime_type'],
+                                    'data' => $att['base64'],
+                                ],
+                            ];
+                        }
+                    }
+                    $anthropicMessages[] = ['role' => 'user', 'content' => $blocks];
+                } else {
+                    $anthropicMessages[] = ['role' => $mappedRole, 'content' => $content];
+                }
+            }
+
+            if (!empty($pendingToolCalls)) {
+                $assistantBlocks = [];
+                foreach ($pendingToolCalls as $tc) {
+                    $fnArgs = is_string($tc['function']['arguments'] ?? '')
+                        ? (json_decode($tc['function']['arguments'], true) ?? [])
+                        : ($tc['function']['arguments'] ?? []);
+                    $assistantBlocks[] = [
+                        'type' => 'tool_use',
+                        'id' => $tc['id'] ?? ('toolu_' . uniqid()),
+                        'name' => $tc['function']['name'] ?? '',
+                        'input' => empty($fnArgs) ? new \stdClass() : $fnArgs,
+                    ];
+                }
+                $anthropicMessages[] = ['role' => 'assistant', 'content' => $assistantBlocks];
+
+                $toolResultBlocks = [];
+                foreach ($toolResults as $tr) {
+                    $toolResultBlocks[] = [
+                        'type' => 'tool_result',
+                        'tool_use_id' => $tr['call_id'] ?? ('toolu_' . uniqid()),
+                        'content' => is_string($tr['result']) ? $tr['result'] : json_encode($tr['result']),
+                    ];
+                }
+                $anthropicMessages[] = ['role' => 'user', 'content' => $toolResultBlocks];
+            }
+
+            $normalizedBase = $this->normalizeBaseUrl((string) $provider->base_url);
+            $endpoint = rtrim($normalizedBase, '/') . '/messages';
+
+            $payload = [
+                'model' => $model,
+                'max_tokens' => 8192,
+                'temperature' => 0.2,
+                'messages' => $anthropicMessages,
+            ];
+            if ($systemText !== '') {
+                $payload['system'] = $systemText;
+            }
+            if (!empty($tools)) {
+                $payload['tools'] = array_map(function ($t) {
+                    return [
+                        'name' => $t['name'],
+                        'description' => $t['description'] ?? '',
+                        'input_schema' => $t['input_schema'],
+                    ];
+                }, $tools);
+            }
+
+            $http = Http::withoutVerifying()
+                ->withHeaders([
+                    'x-api-key' => $apiKey,
+                    'anthropic-version' => '2023-06-01',
+                    'Content-Type' => 'application/json',
+                ])
+                ->withOptions([
+                    'force_ip_resolve' => 'v4',
+                    'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
+                ])
+                ->timeout(300);
+
+            $response = $http->post($endpoint, $payload);
+
+            if ($response->status() === 400 && str_contains(strtolower($response->body()), 'max_tokens')) {
+                $payload['max_tokens'] = 4096;
+                $response = $http->post($endpoint, $payload);
+            }
+
+            if (!$response->successful()) {
+                return ['ok' => false, 'response' => $response];
+            }
+
+            $data = $response->json();
+            $text = '';
+            $extractedToolCalls = [];
+            foreach ($data['content'] ?? [] as $block) {
+                $type = $block['type'] ?? '';
+                if ($type === 'text' && !empty($block['text'])) {
+                    $text .= $block['text'];
+                } elseif ($type === 'tool_use') {
+                    $extractedToolCalls[] = [
+                        'id' => $block['id'] ?? ('toolu_' . uniqid()),
+                        'type' => 'function',
+                        'function' => [
+                            'name' => $block['name'] ?? '',
+                            'arguments' => json_encode($block['input'] ?? []),
+                        ],
+                    ];
+                }
+            }
+
+            $inputTokens = (int) ($data['usage']['input_tokens'] ?? 500);
+            $outputTokens = (int) ($data['usage']['output_tokens'] ?? 500);
+            $totalTokens = $inputTokens + $outputTokens;
+
+            $provider->increment('total_tokens_used', $totalTokens);
+            $provider->update([
+                'status' => 'active',
+                'last_checked_at' => now(),
+                'last_error' => null,
+                'cooldown_until' => null,
+            ]);
+
+            $msgPayload = [
+                'role' => 'assistant',
+                'content' => $text,
+            ];
+            if (!empty($extractedToolCalls)) {
+                $msgPayload['tool_calls'] = $extractedToolCalls;
+            }
+
+            return [
+                'ok' => true,
+                'result' => [
+                    'provider_id'   => $provider->id,
+                    'provider_used' => $provider->name,
+                    'model_used'    => $model,
+                    'message'       => $msgPayload,
+                    'finish_reason' => !empty($extractedToolCalls) ? 'tool_calls' : 'stop',
+                    'usage'         => ['total_tokens' => $totalTokens],
                 ],
             ];
-        }, $tools);
+        } catch (\Throwable $e) {
+            return ['ok' => false, 'exception' => $e];
+        }
+    }
+
+    private function retryOpenAiCompatibleOn400($requestHttp, string $endpoint, array $payload, Response $response): Response
+    {
+        $lower = strtolower($response->body());
+        $retryPayload = $payload;
+        $changed = false;
+
+        if (str_contains($lower, 'temperature') && isset($retryPayload['temperature'])) {
+            unset($retryPayload['temperature']);
+            $changed = true;
+        }
+        if (str_contains($lower, 'max_tokens') || str_contains($lower, 'max_completion_tokens')) {
+            if (isset($retryPayload['max_tokens']) && str_contains($lower, 'max_completion_tokens')) {
+                $retryPayload['max_completion_tokens'] = min((int) $retryPayload['max_tokens'], 8192);
+                unset($retryPayload['max_tokens'], $retryPayload['temperature']);
+                $changed = true;
+            } elseif (isset($retryPayload['max_tokens']) && (int) $retryPayload['max_tokens'] > 4096) {
+                $retryPayload['max_tokens'] = 4096;
+                $changed = true;
+            } elseif (isset($retryPayload['max_completion_tokens']) && (int) $retryPayload['max_completion_tokens'] > 8192) {
+                $retryPayload['max_completion_tokens'] = 8192;
+                $changed = true;
+            }
+        }
+        if ((str_contains($lower, 'tool') || str_contains($lower, 'function')) && isset($retryPayload['tools'])) {
+            unset($retryPayload['tools'], $retryPayload['tool_choice']);
+            $changed = true;
+        }
+
+        if ($changed) {
+            return $requestHttp->post($endpoint, $retryPayload);
+        }
+
+        return $response;
     }
 
     private function callOpenAiResponsesEndpoint(
@@ -921,8 +1251,12 @@ class MultiAiRouterService
         ]);
     }
 
-    private function isOpenAiResponsesOnlyModel(string $model): bool
+    private function isOpenAiResponsesOnlyModel(string $model, string $baseUrl = ''): bool
     {
+        $u = strtolower($baseUrl);
+        if ($u !== '' && !str_contains($u, 'api.openai.com')) {
+            return false;
+        }
         return str_contains(strtolower($model), 'codex');
     }
 
@@ -933,6 +1267,12 @@ class MultiAiRouterService
             return $clean;
         }
         $lower = strtolower($clean);
+        if (str_contains($lower, 'api.groq.com') && preg_match('#^https?://api\.groq\.com/openai$#i', $clean)) {
+            return $clean . '/v1';
+        }
+        if (str_contains($lower, 'openrouter.ai') && preg_match('#^https?://openrouter\.ai/api$#i', $clean)) {
+            return $clean . '/v1';
+        }
         if (
             !preg_match('#/v\d+(beta)?(/openai)?$#i', $clean)
             && (
@@ -948,26 +1288,31 @@ class MultiAiRouterService
         return $clean;
     }
 
-    private function buildOpenAiChatPayload(string $model, array $messages, array $tools = []): array
+    private function buildOpenAiChatPayload(string $model, array $messages, array $tools = [], string $baseUrl = ''): array
     {
         $lower = strtolower($model);
-        $isNewOrReasoning = str_starts_with($lower, 'gpt-6')
+        $u = strtolower($baseUrl);
+        $isOfficialOpenAi = $u === '' || str_contains($u, 'api.openai.com');
+
+        $isOpenAiNewOrReasoning = $isOfficialOpenAi && (
+            str_starts_with($lower, 'gpt-6')
             || str_starts_with($lower, 'gpt-5')
             || str_starts_with($lower, 'o1')
             || str_starts_with($lower, 'o3')
             || str_starts_with($lower, 'o4')
-            || str_contains($lower, 'codex');
+            || str_contains($lower, 'codex')
+        );
 
         $payload = [
             'model' => $model,
             'messages' => $messages,
         ];
 
-        if ($isNewOrReasoning) {
-            $payload['max_completion_tokens'] = 32768;
+        if ($isOpenAiNewOrReasoning) {
+            $payload['max_completion_tokens'] = 16384;
         } else {
             $payload['temperature'] = 0.2;
-            $payload['max_tokens'] = 16384;
+            $payload['max_tokens'] = 8192;
         }
 
         if (!empty($tools)) {

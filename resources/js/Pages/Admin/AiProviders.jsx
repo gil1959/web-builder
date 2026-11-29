@@ -229,6 +229,7 @@ export default function AiProviders({ providers = [] }) {
                     'X-Requested-With': 'XMLHttpRequest',
                 },
                 withCredentials: true,
+                timeout: 60000,
             });
 
             const data = res.data;
@@ -253,7 +254,20 @@ export default function AiProviders({ providers = [] }) {
                 );
             }
         } catch (err) {
-            const errorText = err.response?.data?.message || 'Gagal melakukan tes koneksi ke endpoint.';
+            const httpCode = err.response?.status;
+            const serverMsg = err.response?.data?.message;
+            let errorText = '';
+            if (httpCode === 502 || httpCode === 504) {
+                errorText = `Server hosting memutus koneksi saat pengujian paralel (HTTP ${httpCode} Gateway Timeout). Kurangi jumlah model lambat dalam satu kartu atau coba uji ulang.`;
+            } else if (httpCode === 419) {
+                errorText = 'Sesi keamanan halaman kedaluwarsa (HTTP 419). Muat ulang halaman lalu uji koneksi kembali.';
+            } else if (serverMsg) {
+                errorText = httpCode ? `HTTP ${httpCode}: ${serverMsg}` : serverMsg;
+            } else if (httpCode) {
+                errorText = `Galat HTTP ${httpCode} dari server saat menguji endpoint.`;
+            } else {
+                errorText = `Gagal menghubungi server endpoint (${err.message || 'koneksi terputus'}).`;
+            }
             const fallbackStatus = err.response?.data?.provider_status || 'down';
 
             setTestResults((prev) => ({
