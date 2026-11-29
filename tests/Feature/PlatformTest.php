@@ -84,7 +84,8 @@ class PlatformTest extends TestCase
         $response = $this->get('/workspaces/kasirbudi');
         $response->assertStatus(200);
         $response->assertSee('Kasir Budi Retail POS');
-        $response->assertSee('Beras Pandan Wangi 5kg');
+        $response->assertSee('<footer', false);
+        $response->assertDontSee('Beras Pandan Wangi 5kg');
     }
 
     public function test_pro_user_can_export_project_zip(): void
@@ -1190,5 +1191,197 @@ class PlatformTest extends TestCase
             ->where('pageConfig.section_order.1', 'testimonials')
             ->where('pageConfig.section_order.2', $customKey)
         );
+    }
+
+    public function test_project_generator_honors_relative_path_and_guarantees_full_multi_section_layout(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $subdomain = 'tgen' . substr(uniqid(), -6);
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Studio Arsitek Nusantara',
+            'subdomain' => $subdomain,
+            'storage_path' => "workspaces/{$subdomain}",
+            'description' => 'Web jasa arsitek bangunan modern minimalis dan interior rumah.',
+            'tech_stack' => 'laravel',
+            'status' => 'active',
+            'is_live' => true,
+        ]);
+
+        try {
+            $mockRouter = \Mockery::mock(\App\Services\Ai\MultiAiRouterService::class);
+            $mockRouter->shouldReceive('chatWithFailover')->once()->andReturn([
+                'provider_used' => 'Mock AI',
+                'usage' => ['total_tokens' => 500],
+                'message' => [
+                    'content' => 'File database disiapkan.',
+                    'tool_calls' => [
+                        [
+                            'id' => 'call_rel_1',
+                            'function' => [
+                                'name' => 'write_file',
+                                'arguments' => json_encode([
+                                    'relative_path' => 'includes/custom_note.txt',
+                                    'content' => 'written-via-relative-path',
+                                ]),
+                            ],
+                        ],
+                    ],
+                ],
+            ]);
+            $mockRouter->shouldReceive('chatWithToolResults')->andReturn([
+                'provider_used' => 'Mock AI',
+                'usage' => ['total_tokens' => 400],
+                'message' => [
+                    'content' => 'Selesai tanpa frontend.',
+                    'tool_calls' => [],
+                ],
+            ]);
+
+            $generator = new \App\Services\Ai\ProjectGeneratorService(
+                $mockRouter,
+                new \App\Services\Ai\WorkspaceToolExecutor()
+            );
+
+            $result = $generator->generate($project);
+            $this->assertEquals('success', $result['status']);
+
+            // Pastikan parameter relative_path pada tool call write_file tidak terabaikan
+            $this->assertFileExists($project->absolute_storage_path . '/includes/custom_note.txt');
+            $this->assertEquals('written-via-relative-path', file_get_contents($project->absolute_storage_path . '/includes/custom_note.txt'));
+
+            // Pastikan frontend penuh multi-section otomatis terbangun dan bebas dari teks dummy grosir
+            $indexPath = $project->absolute_storage_path . '/public/index.php';
+            $this->assertFileExists($indexPath);
+            $html = file_get_contents($indexPath);
+            $this->assertTrue(str_contains($html, '<header') || str_contains($html, '<nav'));
+            $this->assertStringContainsString('<footer', $html);
+            $this->assertStringNotContainsString('Daftar Produk Awal', $html);
+
+            // Uji pula WorkspaceProvisioner tidak lagi menghasilkan daftar grosir Kopi Arabika dummy
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            app(\App\Services\Hosting\WorkspaceProvisioner::class)->provision($project);
+            $provisionedHtml = file_get_contents($project->absolute_storage_path . '/public/index.php');
+            $this->assertStringContainsString('<footer', $provisionedHtml);
+            $this->assertStringNotContainsString('Kopi Arabika 200g', $provisionedHtml);
+        } finally {
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+        }
+    }
+
+    public function test_live_route_serves_workspace_html_with_base_href_and_asset_rewrites(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $subdomain = 'tlive' . substr(uniqid(), -6);
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Klinik Gigi Sejahtera',
+            'subdomain' => $subdomain,
+            'storage_path' => "workspaces/{$subdomain}",
+            'description' => 'Web klinik gigi modern.',
+            'tech_stack' => 'html',
+            'status' => 'active',
+            'is_live' => true,
+        ]);
+
+        try {
+            $pubDir = $project->absolute_storage_path . '/public';
+            \Illuminate\Support\Facades\File::ensureDirectoryExists($pubDir);
+            \Illuminate\Support\Facades\File::put(
+                $pubDir . '/index.php',
+                '<!doctype html><html><head><title>Klinik Gigi</title></head><body><img src="/uploads/hero.jpg"><img src="/images/logo.png"><h1>Halo Klinik</h1></body></html>'
+            );
+
+            $res = $this->get("/live/{$subdomain}");
+            $res->assertStatus(200);
+            $content = $res->getContent();
+            $this->assertStringContainsString("<base href=\"/live/{$subdomain}/\">", $content);
+            $this->assertStringContainsString("/live/{$subdomain}/uploads/hero.jpg", $content);
+            $this->assertStringContainsString("/live/{$subdomain}/images/logo.png", $content);
+            $this->assertStringContainsString('<h1>Halo Klinik</h1>', $content);
+        } finally {
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+        }
+    }
+
+    public function test_openai_connection_normalizes_missing_v1_and_uses_max_completion_tokens(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+        $capturedPayload = null;
+        $capturedUrl = null;
+
+        \Illuminate\Support\Facades\Http::fake(function (\Illuminate\Http\Client\Request $request) use (&$capturedPayload, &$capturedUrl) {
+            $capturedUrl = $request->url();
+            $capturedPayload = $request->data();
+
+            return \Illuminate\Support\Facades\Http::response([
+                'id' => 'chatcmpl-test',
+                'choices' => [['message' => ['content' => 'pong']]],
+            ], 200);
+        });
+
+        $res = $this->actingAs($admin)->postJson('/admin/ai-providers/test-connection', [
+            'base_url' => 'https://api.openai.com/',
+            'model_id' => 'gpt-5.4',
+            'api_key' => 'sk-test-openai-key-123',
+        ]);
+
+        $res->assertStatus(200);
+        $res->assertJsonPath('status', 'success');
+        $this->assertEquals('https://api.openai.com/v1/chat/completions', $capturedUrl);
+        $this->assertIsArray($capturedPayload);
+        $this->assertArrayHasKey('max_completion_tokens', $capturedPayload);
+        $this->assertArrayNotHasKey('max_tokens', $capturedPayload);
+        $this->assertEquals('gpt-5.4', $capturedPayload['model']);
+    }
+
+    public function test_pure_php_apk_builder_generates_valid_signed_apk_without_android_sdk(): void
+    {
+        $baseApk = resource_path('android/base-webview.apk');
+        $this->assertFileExists($baseApk);
+
+        $apkOut = storage_path('app/test_phpunit_pure.apk');
+        $aabOut = storage_path('app/test_phpunit_pure.aab');
+        @unlink($apkOut);
+        @unlink($aabOut);
+
+        try {
+            $logs = [];
+            $builder = new \App\Services\Hosting\PurePhpApkBuilder();
+            $ok = $builder->buildSignedApk(
+                $baseApk,
+                'com.vibecoder.testapp',
+                'Sivi Tour App',
+                'https://app.sividev.com/live/sivitour',
+                '<html><body><h1>Sivi Tour App</h1></body></html>',
+                storage_path('app/nonexistent_pub_dir'),
+                $apkOut,
+                $aabOut,
+                $logs
+            );
+
+            $this->assertTrue($ok);
+            $this->assertFileExists($apkOut);
+            $this->assertGreaterThan(10000, filesize($apkOut));
+
+            $zip = new \ZipArchive();
+            $this->assertTrue($zip->open($apkOut) === true);
+            $this->assertNotFalse($zip->locateName('AndroidManifest.xml'));
+            $this->assertNotFalse($zip->locateName('resources.arsc'));
+            $this->assertNotFalse($zip->locateName('classes.dex'));
+            $this->assertNotFalse($zip->locateName('assets/app_config.json'));
+            $this->assertNotFalse($zip->locateName('META-INF/MANIFEST.MF'));
+            $this->assertNotFalse($zip->locateName('META-INF/CERT.SF'));
+            $this->assertNotFalse($zip->locateName('META-INF/CERT.RSA'));
+            $zip->close();
+
+            $raw = file_get_contents($apkOut);
+            $this->assertStringContainsString('APK Sig Block 42', $raw);
+        } finally {
+            @unlink($apkOut);
+            @unlink($aabOut);
+        }
     }
 }

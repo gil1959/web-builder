@@ -64,10 +64,12 @@ class AiProviderController extends Controller
             $apiKey = Crypt::encryptString($validated['api_key']);
         }
 
+        $baseUrl = $this->normalizeBaseUrl($validated['base_url']);
+
         $provider = AiProvider::create([
             'name' => $validated['name'],
             'model_id' => $validated['model_id'],
-            'base_url' => $validated['base_url'],
+            'base_url' => $baseUrl,
             'api_key' => $apiKey,
             'priority' => (int) $validated['priority'],
             'status' => $validated['status'],
@@ -134,6 +136,8 @@ class AiProviderController extends Controller
             $validated['status'] = 'down';
             $validated['last_error'] = 'Kunci API belum dikonfigurasi';
         }
+
+        $validated['base_url'] = $this->normalizeBaseUrl($validated['base_url']);
 
         $provider->update($validated);
 
@@ -214,7 +218,7 @@ class AiProviderController extends Controller
         $providerId = $request->input('provider_id');
         $provider = $providerId ? AiProvider::find($providerId) : null;
 
-        $baseUrl = $request->input('base_url') ?: ($provider ? $provider->base_url : null);
+        $baseUrl = $this->normalizeBaseUrl((string) ($request->input('base_url') ?: ($provider ? $provider->base_url : '')));
         $modelId = $request->input('model_id') ?: ($provider ? $provider->model_id : null);
         
         // Cek kunci API dari input request terlebih dahulu, jika kosong gunakan kunci tersimpan
@@ -326,15 +330,19 @@ class AiProviderController extends Controller
                             'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
                         ])
                         ->withToken($apiKey)
-                        ->timeout(10);
+                        ->timeout(25);
 
                     $openAiPayload = [
                         'model' => $currModel,
                         'messages' => [
                             ['role' => 'user', 'content' => 'ping']
                         ],
-                        'max_tokens' => 1,
                     ];
+                    if ($this->usesCompletionTokensParam($currModel, $baseUrl)) {
+                        $openAiPayload['max_completion_tokens'] = 16;
+                    } else {
+                        $openAiPayload['max_tokens'] = 1;
+                    }
 
                     $response = $reqHttp->post($endpointUrl, $openAiPayload);
                 }
@@ -355,18 +363,23 @@ class AiProviderController extends Controller
                     $httpStatus = $response->status();
                     $body = $response->body();
                     $lowerBody = strtolower($body);
+                    $apiErrMsg = trim((string) ($response->json('error.message') ?? ''));
 
                     if ($httpStatus === 503 || str_contains($lowerBody, 'high demand') || str_contains($lowerBody, 'spikes in demand') || str_contains($lowerBody, 'unavailable')) {
-                        $mMsg = 'Server Google Sibuk / Beban Tinggi Sementara (HTTP 503)';
+                        $mMsg = 'Server Sibuk / Beban Tinggi Sementara (HTTP 503)';
                     } elseif ($httpStatus === 429) {
                         $mMsg = 'Limit Frekuensi / Kuota Terlampaui (HTTP 429)';
                     } elseif ($httpStatus === 401 || $httpStatus === 403 || ($httpStatus === 400 && (str_contains($lowerBody, 'api key') || str_contains($lowerBody, 'api_key_invalid')))) {
                         $mMsg = 'Kunci API Tidak Valid / Ditolak';
                         $authError = "Kunci API tidak valid atau belum diaktifkan (HTTP {$httpStatus}).";
                     } elseif ($httpStatus === 404 || str_contains($lowerBody, 'not found') || str_contains($lowerBody, 'does not exist')) {
-                        $mMsg = 'Model Tidak Dikenali / Tidak Didukung (HTTP 404)';
+                        $mMsg = $apiErrMsg !== ''
+                            ? "Model Tidak Dikenali (HTTP {$httpStatus}): {$apiErrMsg}"
+                            : "Model Tidak Dikenali / Tidak Didukung (HTTP {$httpStatus})";
                     } else {
-                        $mMsg = "Galat HTTP {$httpStatus}";
+                        $mMsg = $apiErrMsg !== ''
+                            ? "Galat HTTP {$httpStatus}: {$apiErrMsg}"
+                            : "Galat HTTP {$httpStatus}";
                     }
 
                     $testedModels[] = [
@@ -444,6 +457,7 @@ class AiProviderController extends Controller
 
         if ($provider) {
             $saveData = [
+                'base_url' => $baseUrl,
                 'status' => $providerStatus,
                 'latency_ms' => $avgLatency,
                 'last_checked_at' => now(),
@@ -458,7 +472,6 @@ class AiProviderController extends Controller
                 $optimizedModelOrder = implode(', ', array_merge($successfulModelNames, $otherModelNames));
 
                 $saveData['model_id'] = $optimizedModelOrder;
-                $saveData['base_url'] = $baseUrl;
                 if (!empty($apiKey)) {
                     $saveData['api_key'] = Crypt::encryptString($apiKey);
                 }
@@ -483,7 +496,7 @@ class AiProviderController extends Controller
         $providerId = $request->input('provider_id');
         $provider = $providerId ? AiProvider::find($providerId) : null;
 
-        $baseUrl = $request->input('base_url') ?: ($provider ? $provider->base_url : null);
+        $baseUrl = $this->normalizeBaseUrl((string) ($request->input('base_url') ?: ($provider ? $provider->base_url : '')));
         $apiKey = $request->input('api_key');
         if (empty($apiKey) && $provider) {
             $apiKey = $provider->decrypted_api_key;
@@ -578,5 +591,46 @@ class AiProviderController extends Controller
             'message' => 'Berhasil mengambil ' . count($models) . ' model live langsung dari API provider.',
             'models' => $models,
         ]);
+    }
+
+    private function normalizeBaseUrl(string $baseUrl): string
+    {
+        $url = rtrim(trim($baseUrl), '/');
+        if ($url === '') {
+            return '';
+        }
+
+        $lower = strtolower($url);
+        if (str_contains($lower, 'api.openai.com') && preg_match('#^https?://api\.openai\.com$#i', $url)) {
+            return $url . '/v1';
+        }
+        if (str_contains($lower, 'api.groq.com') && preg_match('#^https?://api\.groq\.com/openai$#i', $url)) {
+            return $url . '/v1';
+        }
+        if (str_contains($lower, 'api.x.ai') && preg_match('#^https?://api\.x\.ai$#i', $url)) {
+            return $url . '/v1';
+        }
+        if (str_contains($lower, 'api.mistral.ai') && preg_match('#^https?://api\.mistral\.ai$#i', $url)) {
+            return $url . '/v1';
+        }
+        if (str_contains($lower, 'openrouter.ai') && preg_match('#^https?://openrouter\.ai/api$#i', $url)) {
+            return $url . '/v1';
+        }
+
+        return $url;
+    }
+
+    private function usesCompletionTokensParam(string $modelId, string $baseUrl): bool
+    {
+        $m = strtolower($modelId);
+        $u = strtolower($baseUrl);
+
+        return str_contains($u, 'api.openai.com')
+            || str_starts_with($m, 'gpt-6')
+            || str_starts_with($m, 'gpt-5')
+            || str_starts_with($m, 'o1')
+            || str_starts_with($m, 'o3')
+            || str_starts_with($m, 'o4')
+            || str_contains($m, 'codex');
     }
 }

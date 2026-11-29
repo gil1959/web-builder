@@ -34,7 +34,7 @@ const isVideoUrl = (url = '') => {
     return /\.(mp4|webm|mov)(\?.*)?$/i.test(url) || url.startsWith('data:video/') || (url.startsWith('blob:') && url.includes('video'));
 };
 
-export default function CreateProject({ templates = [], baseDomain = '', userCredits = 0 }) {
+export default function CreateProject({ templates = [], baseDomain = '', userCredits = 0, wildcardEnabled = false }) {
     // Current Wizard Step: 1 | 2 | 3 | 4
     const [currentStep, setCurrentStep] = useState(1);
 
@@ -1038,9 +1038,11 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
                                     <span className="font-bold text-slate-900 text-sm">{name}</span>
                                 </div>
                                 <div>
-                                    <span className="text-slate-400 block font-semibold text-[11px]">Subdomain:</span>
+                                    <span className="text-slate-400 block font-semibold text-[11px]">URL Publik / Subdomain:</span>
                                     <span className="font-mono text-honk-blue font-bold text-xs">
-                                        {subdomain || 'Otomatis dibuat'}.{baseDomain || 'vibecoder.id'}
+                                        {wildcardEnabled
+                                            ? `${subdomain || 'Otomatis dibuat'}.${baseDomain || 'vibecoder.id'}`
+                                            : `${baseDomain ? baseDomain + '/' : ''}live/${subdomain || 'otomatis'}`}
                                     </span>
                                 </div>
                                 <div>

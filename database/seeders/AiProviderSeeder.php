@@ -19,7 +19,7 @@ class AiProviderSeeder extends Seeder
         ]);
 
         AiProvider::firstOrCreate(['name' => 'openai'], [
-            'model_id' => 'gpt-6-astra, gpt-6.1-sol, gpt-6.1-terra',
+            'model_id' => 'gpt-5.4, gpt-4.1, gpt-4o',
             'base_url' => 'https://api.openai.com/v1',
             'api_key' => '',
             'priority' => 2,

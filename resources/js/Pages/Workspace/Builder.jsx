@@ -40,6 +40,8 @@ export default function Builder({
     initialFiles = [],
     baseDomain = '',
     previewUrl: initialPreviewUrl = '',
+    liveUrl: initialLiveUrl = '',
+    wildcardEnabled = false,
 }) {
     const { auth } = usePage().props;
     const user = auth?.user;
@@ -102,11 +104,12 @@ export default function Builder({
         });
     };
 
-    // Dynamic Preview URL dan Display Domain
+    // Dynamic Preview URL dan Display Domain (Aman HTTPS di cPanel via /live/{subdomain})
     const previewUrl = initialPreviewUrl || `/workspaces/${project.subdomain}`;
-    const displayDomain = baseDomain
-        ? `${project.subdomain}.${baseDomain}`
-        : `${project.subdomain}.vibecoder.id`;
+    const fullLiveUrl = initialLiveUrl || `/live/${project.subdomain}`;
+    const displayDomain = wildcardEnabled
+        ? `${project.subdomain}.${baseDomain || 'vibecoder.id'}`
+        : `${baseDomain ? baseDomain + '/' : ''}live/${project.subdomain}`;
 
     const getCsrfToken = () => {
         return document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
@@ -878,11 +881,17 @@ export default function Builder({
                                     </button>
                                 </div>
 
-                                {/* Address Pill */}
-                                <div className="flex items-center space-x-1.5 font-mono text-[11px] px-2.5 py-1 rounded-[8px] bg-slate-100 border border-slate-200 text-slate-700">
+                                {/* Address Pill (Klik untuk buka URL HTTPS publik /live/{subdomain}) */}
+                                <a
+                                    href={fullLiveUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    title={`Buka situs live: ${fullLiveUrl}`}
+                                    className="flex items-center space-x-1.5 font-mono text-[11px] px-2.5 py-1 rounded-[8px] bg-slate-100 hover:bg-blue-50 border border-slate-200 hover:border-honk-blue/40 text-slate-700 hover:text-honk-blue transition"
+                                >
                                     <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                                    <span className="font-bold truncate max-w-[120px] sm:max-w-xs">{displayDomain}</span>
-                                </div>
+                                    <span className="font-bold truncate max-w-[140px] sm:max-w-xs">{displayDomain}</span>
+                                </a>
 
                                 {/* Refresh Button */}
                                 <button
@@ -896,7 +905,7 @@ export default function Builder({
 
                                 {/* Open Full Tab Button */}
                                 <a
-                                    href={`${previewUrl}?t=${previewKey}`}
+                                    href={`${fullLiveUrl}?t=${previewKey}`}
                                     target="_blank"
                                     rel="noopener noreferrer"
                                     className="text-slate-700 hover:text-honk-blue flex items-center space-x-1.5 px-2.5 py-1 rounded-[8px] hover:bg-slate-50 transition font-bold border border-slate-200 bg-white shadow-xs"

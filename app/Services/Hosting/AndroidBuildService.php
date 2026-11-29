@@ -15,11 +15,15 @@ class AndroidBuildService
             throw new Exception("Fitur Kompilasi Berkas APK dan AAB eksklusif untuk pelanggan Paket Profesional.");
         }
 
+        $liveUrl = config('ai_agent.wildcard_subdomain_enabled')
+            ? "https://{$project->subdomain}." . config('ai_agent.base_domain')
+            : url("/live/{$project->subdomain}");
+
         $logs = [
             '[Inisialisasi] Memulai pipeline kompilasi Capacitor Android Engine...',
             "[Konfigurasi] Paket Aplikasi: {$packageName}",
             "[Konfigurasi] Nama Aplikasi: {$appName}",
-            "[Target] Mengaitkan endpoint produksi: https://{$project->subdomain}." . config('ai_agent.base_domain'),
+            "[Target] Mengaitkan endpoint produksi: {$liveUrl}",
         ];
 
         $project->update([
@@ -30,9 +34,7 @@ class AndroidBuildService
         ]);
 
         // 1. Siapkan direktori scaffold proyek Android di ruang kerja
-        $storagePath = str_starts_with($project->storage_path, '/') || str_contains($project->storage_path, ':')
-            ? $project->storage_path
-            : base_path($project->storage_path);
+        $storagePath = $project->absolute_storage_path;
 
         $androidScaffoldDir = "{$storagePath}/android-scaffold";
         File::ensureDirectoryExists("{$androidScaffoldDir}/android/app/src/main/res/values");
@@ -44,7 +46,7 @@ class AndroidBuildService
             'webDir' => 'public',
             'bundledWebRuntime' => false,
             'server' => [
-                'url' => "http://127.0.0.1:8000/workspaces/{$project->subdomain}",
+                'url' => $liveUrl,
                 'cleartext' => true,
             ],
             'android' => [
@@ -150,13 +152,30 @@ XML;
             $logs
         );
 
+        // Jika Android SDK/JDK/shell_exec tidak tersedia (seperti di shared hosting cPanel), gunakan PurePhpApkBuilder
         if (!$buildSuccess) {
-            // Fallback biner jika SDK tidak terdeteksi
-            $apkBinaryContent = "PK\x03\x04" . "VIBECODER_ANDROID_APK_BINARY\nPackage: {$packageName}\nApp: {$appName}\nTimestamp: " . now()->toIso8601String();
-            $aabBinaryContent = "PK\x03\x04" . "VIBECODER_ANDROID_AAB_BUNDLE\nPackage: {$packageName}\nApp: {$appName}\nTimestamp: " . now()->toIso8601String();
+            $logs[] = '[Build Engine] Menggunakan Pure-PHP APK Builder & Signer (tanpa membutuhkan Android SDK/JDK di server)...';
+            $offlineHtml = $this->renderOfflineWebHtml($storagePath, $appName);
+            $pureBuilder = app(PurePhpApkBuilder::class);
+            $buildSuccess = $pureBuilder->buildSignedApk(
+                resource_path('android/base-webview.apk'),
+                $packageName,
+                $appName,
+                $liveUrl,
+                $offlineHtml,
+                "{$storagePath}/public",
+                $apkFinalPath,
+                $aabFinalPath,
+                $logs
+            );
+        }
 
-            File::put($apkFinalPath, $apkBinaryContent);
-            File::put($aabFinalPath, $aabBinaryContent);
+        if (!$buildSuccess || !File::exists($apkFinalPath) || filesize($apkFinalPath) < 8000) {
+            $project->update([
+                'build_status' => 'failed',
+                'build_logs' => $logs,
+            ]);
+            throw new Exception('Kompilasi berkas APK gagal menghasilkan biner Android yang valid. Pastikan ekstensi PHP ZipArchive & OpenSSL aktif serta resources/android/base-webview.apk tersedia.');
         }
 
         // Salin juga ke storage/app/public agar persistensi ganda aman
@@ -512,19 +531,12 @@ JAVA;
         return false;
     }
 
-    /**
-     * Siapkan dan kemas berkas web pengguna ke direktori assets/www aplikasi Android
-     */
-    private function prepareWebAssets(string $assetsDir, string $storagePath, string $appName): void
+    private function renderOfflineWebHtml(string $storagePath, string $appName): string
     {
-        $wwwDir = "{$assetsDir}/www";
-        File::ensureDirectoryExists($wwwDir);
-
         $htmlContent = null;
         if (file_exists("{$storagePath}/public/index.html")) {
             $htmlContent = file_get_contents("{$storagePath}/public/index.html");
         } elseif (file_exists("{$storagePath}/public/index.php")) {
-            // Evaluasi index.php untuk menghasilkan berkas statis HTML murni
             $currentDir = getcwd();
             chdir("{$storagePath}/public");
             try {
@@ -536,17 +548,35 @@ JAVA;
                 include "{$storagePath}/public/index.php";
                 $htmlContent = ob_get_clean();
             } catch (\Throwable $e) {
-                ob_end_clean();
+                if (ob_get_level() > 0) {
+                    ob_end_clean();
+                }
                 $raw = file_get_contents("{$storagePath}/public/index.php");
                 $htmlContent = preg_replace('/<\?php.*?\?>/s', '', $raw);
             } finally {
-                chdir($currentDir);
+                if ($currentDir) {
+                    chdir($currentDir);
+                }
             }
         }
 
         if (!$htmlContent || trim($htmlContent) === '') {
-            $htmlContent = "<!DOCTYPE html><html lang='id'><head><meta charset='utf-8'><title>{$appName}</title><script src='https://cdn.tailwindcss.com'></script></head><body class='bg-slate-900 text-white flex items-center justify-center min-h-screen font-sans'><div class='text-center p-8'><h1 class='text-3xl font-extrabold mb-2'>{$appName}</h1><p class='text-slate-400'>Aplikasi berhasil dimuat secara offline.</p></div></body></html>";
+            $safeName = htmlspecialchars($appName, ENT_QUOTES, 'UTF-8');
+            $htmlContent = "<!DOCTYPE html><html lang='id'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>{$safeName}</title><script src='https://cdn.tailwindcss.com'></script></head><body class='bg-slate-900 text-white flex items-center justify-center min-h-screen font-sans'><div class='text-center p-8'><h1 class='text-3xl font-extrabold mb-2'>{$safeName}</h1><p class='text-slate-400'>Aplikasi berhasil dimuat secara offline.</p></div></body></html>";
         }
+
+        return $htmlContent;
+    }
+
+    /**
+     * Siapkan dan kemas berkas web pengguna ke direktori assets/www aplikasi Android
+     */
+    private function prepareWebAssets(string $assetsDir, string $storagePath, string $appName): void
+    {
+        $wwwDir = "{$assetsDir}/www";
+        File::ensureDirectoryExists($wwwDir);
+
+        $htmlContent = $this->renderOfflineWebHtml($storagePath, $appName);
 
         File::put("{$assetsDir}/index.html", $htmlContent);
         File::put("{$wwwDir}/index.html", $htmlContent);

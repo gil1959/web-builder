@@ -18,7 +18,7 @@ import {
     Lock,
 } from 'lucide-react';
 
-export default function Index({ projects = [], maxProjects = 1, canCreate = true, baseDomain = '' }) {
+export default function Index({ projects = [], maxProjects = 1, canCreate = true, baseDomain = '', wildcardEnabled = false }) {
     const { auth } = usePage().props;
     const allowStudio = auth?.user?.capabilities?.allow_studio ?? true;
     const [projectToDelete, setProjectToDelete] = useState(null);
@@ -108,9 +108,16 @@ export default function Index({ projects = [], maxProjects = 1, canCreate = true
                                             <h3 className="font-extrabold text-base text-slate-900 tracking-tight">
                                                 {project.name}
                                             </h3>
-                                            <p className="text-xs text-honk-blue font-mono font-semibold mt-0.5">
-                                                {project.subdomain}.{baseDomain || 'vibecoder.id'}
-                                            </p>
+                                            <a
+                                                href={wildcardEnabled ? `https://${project.subdomain}.${baseDomain || 'vibecoder.id'}` : `/live/${project.subdomain}`}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="text-xs text-honk-blue font-mono font-semibold mt-0.5 hover:underline inline-block"
+                                            >
+                                                {wildcardEnabled
+                                                    ? `${project.subdomain}.${baseDomain || 'vibecoder.id'}`
+                                                    : `${baseDomain ? baseDomain + '/' : ''}live/${project.subdomain}`}
+                                            </a>
                                         </div>
                                         <div className="flex items-center space-x-2">
                                             <StatusBadge status={project.status} />
@@ -167,7 +174,7 @@ export default function Index({ projects = [], maxProjects = 1, canCreate = true
 
                                 <div className="mt-6 pt-4 border-t border-slate-100 flex items-center justify-between gap-3">
                                     <a
-                                        href={`/workspaces/${project.subdomain}`}
+                                        href={wildcardEnabled ? `https://${project.subdomain}.${baseDomain || 'vibecoder.id'}` : `/live/${project.subdomain}`}
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         className="text-xs text-slate-600 hover:text-honk-blue font-semibold flex items-center space-x-1 transition"

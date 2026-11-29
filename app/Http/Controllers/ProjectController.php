@@ -32,6 +32,7 @@ class ProjectController extends Controller
             'maxProjects' => $maxProjects,
             'canCreate' => $canCreate,
             'baseDomain' => $baseDomain,
+            'wildcardEnabled' => (bool) config('ai_agent.wildcard_subdomain_enabled', false),
         ]);
     }
 
@@ -58,6 +59,7 @@ class ProjectController extends Controller
             'templates' => $templates,
             'baseDomain' => $baseDomain,
             'userCredits' => $user->ai_credits,
+            'wildcardEnabled' => (bool) config('ai_agent.wildcard_subdomain_enabled', false),
         ]);
     }
 

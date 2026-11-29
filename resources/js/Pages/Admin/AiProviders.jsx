@@ -588,7 +588,7 @@ export default function AiProviders({ providers = [] }) {
                                                 placeholder="https://api.openai.com/v1"
                                                 className="w-full p-2.5 bg-slate-50 border border-slate-300 rounded-button text-slate-900 font-mono focus:bg-white focus:border-honk-blue focus:ring-1 focus:ring-honk-blue transition"
                                             />
-                                            <p className="text-[11px] text-slate-400 mt-1">URL server penyedia yang kompatibel format OpenAI</p>
+                                            <p className="text-[11px] text-slate-400 mt-1">URL server penyedia format OpenAI (otomatis dinormalisasi ke /v1 jika kosong, misal https://api.openai.com/v1). Gunakan tombol Tarik Live dari API untuk melihat model aktif pada kunci Anda.</p>
                                         </div>
 
                                         <div className="md:col-span-5">
@@ -823,10 +823,11 @@ export default function AiProviders({ providers = [] }) {
                                 type="url"
                                 value={newProvider.base_url}
                                 onChange={(e) => setNewProvider({ ...newProvider, base_url: e.target.value })}
-                                placeholder="https://api.groq.com/openai/v1"
+                                placeholder="https://api.openai.com/v1"
                                 required
                                 className="w-full p-2.5 bg-slate-50 border border-slate-300 rounded-button text-slate-900 font-mono focus:bg-white focus:border-honk-blue focus:ring-1 focus:ring-honk-blue transition"
                             />
+                            <p className="text-[11px] text-slate-400 mt-1">Pastikan menyertakan akhiran /v1 jika didukung (misal https://api.openai.com/v1 atau https://api.groq.com/openai/v1).</p>
                         </div>
 
                         <div className="md:col-span-5">

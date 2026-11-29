@@ -43,64 +43,151 @@ class ProjectGeneratorService
 
         $aiSuccess = false;
         $summaryReply = '';
+        $codeFilesWritten = [];
+        $executedToolCalls = [];
+        $tokensDeducted = 0;
+        $providerUsed = 'VibeCoder Engine';
+
+        $checkRealFrontend = function () use ($storageDir, $stack): bool {
+            $primary = in_array($stack, ['laravel', 'php'], true) ? 'public/index.php' : 'public/index.html';
+            $alt = in_array($stack, ['laravel', 'php'], true) ? 'public/index.html' : 'public/index.php';
+
+            foreach ([$primary, $alt] as $rel) {
+                $full = "{$storageDir}/{$rel}";
+                if (File::exists($full)) {
+                    $body = File::get($full);
+                    $hasNav = stripos($body, '<header') !== false || stripos($body, '<nav') !== false;
+                    $hasFooter = stripos($body, '<footer') !== false;
+                    $isDummy = str_contains($body, 'Daftar Produk Awal') && str_contains($body, 'Kopi Arabika 200g');
+                    if (strlen($body) >= 2000 && $hasNav && $hasFooter && !$isDummy) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
 
         try {
             $aiResponse = $this->aiRouter->chatWithFailover($messages, $tools, $systemPrompt);
+            $providerUsed = $aiResponse['provider_used'] ?? 'Multi AI Router';
+            $tokensDeducted += (int) ($aiResponse['usage']['total_tokens'] ?? 1500);
 
-            // 1. Eksekusi tool_calls jika model memanggil tool secara terstruktur
-            $toolCalls = $aiResponse['message']['tool_calls'] ?? null;
-            if (!empty($toolCalls) && is_array($toolCalls)) {
-                foreach ($toolCalls as $call) {
-                    $fnName = $call['function']['name'] ?? '';
-                    $rawArgs = $call['function']['arguments'] ?? '{}';
-                    $args = is_array($rawArgs) ? $rawArgs : json_decode($rawArgs, true);
-                    if ($fnName === 'write_file' && !empty($args['path']) && isset($args['content'])) {
-                        $this->toolExecutor->writeFile($project, $args['path'], $args['content']);
-                        $generatedFiles[] = $args['path'];
+            $maxRounds = 3;
+            $round = 0;
+            $currentResponse = $aiResponse;
+            $convHistory = $messages;
+
+            while ($round < $maxRounds) {
+                $round++;
+                $toolCalls = $currentResponse['message']['tool_calls'] ?? null;
+                $text = (string) ($currentResponse['message']['content'] ?? '');
+                if (trim($text) !== '') {
+                    $summaryReply = $text;
+                }
+
+                $toolResultsThisRound = [];
+
+                // 1. Eksekusi seluruh tool_calls secara presisi
+                if (!empty($toolCalls) && is_array($toolCalls)) {
+                    foreach ($toolCalls as $call) {
+                        $fnName = $call['function']['name'] ?? '';
+                        $rawArgs = $call['function']['arguments'] ?? '{}';
+                        $args = is_array($rawArgs) ? $rawArgs : (json_decode((string) $rawArgs, true) ?? []);
+
+                        // Normalisasi alias parameter path -> relative_path
+                        if (in_array($fnName, ['write_file', 'patch_file'], true) && empty($args['relative_path']) && !empty($args['path'])) {
+                            $args['relative_path'] = $args['path'];
+                        }
+
+                        $execResult = $this->toolExecutor->executeToolCall($project, $fnName, $args);
+                        $executedToolCalls[] = $call;
+                        $toolResultsThisRound[] = [
+                            'call_id' => $call['id'] ?? null,
+                            'tool' => $fnName,
+                            'result' => $execResult,
+                        ];
+
+                        if (in_array($fnName, ['write_file', 'patch_file'], true) && ($execResult['status'] ?? '') === 'success') {
+                            $writtenRel = $execResult['file'] ?? ($args['relative_path'] ?? '');
+                            if ($writtenRel !== '') {
+                                $generatedFiles[] = $writtenRel;
+                                $codeFilesWritten[] = $writtenRel;
+                            }
+                        }
                     }
+                }
+
+                // 2. Ekstraksi blok kode jika model merespons dalam format markdown ```path ... ```
+                if (preg_match_all('/```(?:[a-zA-Z0-9_\-\.]+)?\s*(?:\/\/\s*|#\s*)?([a-zA-Z0-9_\-\.\/]+\.[a-zA-Z0-9]+)\n(.*?)```/s', $text, $matches, PREG_SET_ORDER)) {
+                    foreach ($matches as $m) {
+                        $path = trim($m[1]);
+                        $content = $m[2];
+                        if (!empty($path) && !empty($content)) {
+                            $this->toolExecutor->writeFile($project, $path, $content);
+                            $generatedFiles[] = $path;
+                            $codeFilesWritten[] = $path;
+                        }
+                    }
+                }
+
+                if ($checkRealFrontend()) {
+                    $aiSuccess = true;
+                    break;
+                }
+
+                // Jika belum ada frontend utuh & masih ada putaran, lanjutkan loop agar AI menulis public/index.php atau public/index.html lengkap
+                if ($round < $maxRounds && !empty($toolCalls) && !empty($toolResultsThisRound)) {
+                    $primaryTarget = in_array($stack, ['laravel', 'php'], true) ? 'public/index.php' : 'public/index.html';
+                    $convHistory[] = [
+                        'role' => 'user',
+                        'content' => "Berkas backend/pendukung sudah tersimpan, NAMUN berkas antarmuka utama `{$primaryTarget}` yang lengkap belum selesai ditulis. Panggil `write_file` untuk `{$primaryTarget}` SEKARANG dengan struktur web profesional penuh: Navbar + Logo SVG + Menu Navigasi + CTA, Hero Section, Fitur/Keunggulan, Katalog Layanan/Produk interaktif Alpine.js, Paket Harga / Alur Kerja, Testimoni & FAQ, serta Footer multi-kolom.",
+                    ];
+                    $currentResponse = $this->aiRouter->chatWithToolResults(
+                        $convHistory,
+                        $tools,
+                        $systemPrompt,
+                        $toolCalls,
+                        $toolResultsThisRound
+                    );
+                    $tokensDeducted += (int) ($currentResponse['usage']['total_tokens'] ?? 0);
+                } else {
+                    break;
                 }
             }
 
-            // 2. Ekstraksi blok kode jika model merespons dalam format markdown ```path ... ```
-            $text = $aiResponse['message']['content'] ?? '';
-            if (preg_match_all('/```(?:[a-zA-Z0-9_\-\.]+)?\s*(?:\/\/\s*|#\s*)?([a-zA-Z0-9_\-\.\/]+\.[a-zA-Z0-9]+)\n(.*?)```/s', $text, $matches, PREG_SET_ORDER)) {
-                foreach ($matches as $m) {
-                    $path = trim($m[1]);
-                    $content = $m[2];
-                    if (!empty($path) && !empty($content)) {
-                        $this->toolExecutor->writeFile($project, $path, $content);
-                        $generatedFiles[] = $path;
-                    }
-                }
-            }
-
-            if (count($generatedFiles) > 1) {
+            if ($checkRealFrontend()) {
                 $aiSuccess = true;
-                $summaryReply = $aiResponse['message']['content'] ?? "Aplikasi {$project->name} dengan stack " . strtoupper($stack) . " berhasil direkayasa sesuai PRD dan Desain.";
+                if (trim($summaryReply) === '') {
+                    $summaryReply = "Aplikasi {$project->name} dengan stack " . strtoupper($stack) . " berhasil direkayasa secara penuh dengan struktur navbar, hero, konten fitur, katalog/layanan, dan footer sesuai PRD dan Desain.";
+                }
             }
         } catch (Exception $e) {
             \Illuminate\Support\Facades\Log::info("AI Router fallback to scaffolding engine: " . $e->getMessage());
         }
 
-        // Jika AI tidak menghasilkan berkas lengkap, mesin rekayasa arsitektur full-stack otomatis membangun seluruh aplikasi
-        if (!$aiSuccess || count($generatedFiles) < 2) {
+        // Jika AI belum menghasilkan antarmuka frontend penuh yang siap tampil, bangun scaffold full-stack utuh secara otomatis
+        if (!$aiSuccess || !$checkRealFrontend()) {
             $scaffoldFiles = $this->generateCompleteScaffold($project, $stack, $designSpec);
             $generatedFiles = array_merge($generatedFiles, $scaffoldFiles);
-            $summaryReply = "Aplikasi {$project->name} berhasil diinisialisasi seutuhnya dengan arsitektur resmi " . strtoupper($stack) . ", kepatuhan 100% terhadap dokumen PRD & Design.md, basis data SQLite, komponen antarmuka responsif, dan siap dijalankan serta diekspor.";
+            $summaryReply = "Aplikasi {$project->name} berhasil diinisialisasi seutuhnya dengan arsitektur resmi " . strtoupper($stack) . ", tampilan web lengkap (Navbar, Logo, Hero, Fitur, Katalog Layanan/Paket, Cara Kerja, FAQ, dan Footer), basis data SQLite PDO mandiri, serta kepatuhan terhadap PRD dan Design.md Anda.";
         }
 
-        $tokensDeducted = $aiSuccess ? ($aiResponse['usage']['total_tokens'] ?? 1500) : 1500;
+        if ($tokensDeducted <= 0) {
+            $tokensDeducted = 1500;
+        }
         if ($project->user && $project->user->ai_credits > 0) {
             $deduction = min((int) $tokensDeducted, (int) $project->user->ai_credits);
             $project->user->decrement('ai_credits', $deduction);
         }
 
-        // Simpan pesan awal asisten AI di riwayat proyek
+        // Simpan pesan awal asisten AI di riwayat proyek (bebas emoji)
+        $cleanSummary = trim((string) preg_replace('/[\x{1F600}-\x{1F64F}\x{1F300}-\x{1F5FF}\x{1F680}-\x{1F6FF}\x{1F1E0}-\x{1F1FF}\x{2600}-\x{26FF}\x{2700}-\x{27BF}\x{FE00}-\x{FE0F}\x{1F900}-\x{1F9FF}\x{1FA00}-\x{1FA6F}\x{1FA70}-\x{1FAFF}]/u', '', $summaryReply));
         ProjectMessage::create([
             'project_id' => $project->id,
             'role' => 'assistant',
-            'content' => $summaryReply . "\n\nSeluruh struktur direktori, model, kontroler, rute, dan antarmuka web telah selesai dibangun sesuai spesifikasi PRD dan Template Desain Anda. Anda dapat meninjau pratinjau langsung, memeriksa kode sumber di tab Berkas, atau mengunduh arsip ZIP.",
-            'provider_used' => $aiSuccess ? ($aiResponse['provider_used'] ?? 'Multi AI Router') : 'VibeCoder Engine',
+            'content' => $cleanSummary . "\n\nSeluruh struktur berkas dan antarmuka lengkap website telah selesai dibangun. Anda dapat memeriksa pratinjau langsung di panel kanan atau melihat berkas kode sumber di tab Berkas & Kode.",
+            'tool_calls' => !empty($executedToolCalls) ? $executedToolCalls : null,
+            'provider_used' => $aiSuccess ? $providerUsed : 'VibeCoder Engine',
             'tokens_used' => $tokensDeducted,
             'credits_deducted' => $tokensDeducted,
         ]);
@@ -487,40 +574,47 @@ class ProjectGeneratorService
     protected function buildSystemPrompt(Project $project, string $stack, string $designSpec): string
     {
         return <<<PROMPT
-Anda adalah Principal Software Engineer & UI/UX Architect AI di platform VibeCoder. Tugas utama Anda adalah merekayasa SELURUH aplikasi web yang LENGKAP, KAYA FITUR, DAN BERFUNGSI SEPENUHNYA dalam SATU KALI EKSEKUSI tool calls.
+Anda adalah Principal Software Engineer & UI/UX Architect AI di platform VibeCoder. Tugas utama Anda adalah merekayasa SELURUH aplikasi web yang LENGKAP, KAYA FITUR, BERESTETIKA TINGGI, DAN BERFUNGSI SEPENUHNYA menggunakan pemanggilan tool `write_file`.
 
 STACK PILIHAN PENGGUNA: {$stack} (Pilihan: laravel, nextjs, vitejs)
 
-ATURAN STRUKTUR DAN ARSITEKTUR KETAT:
-1. Anda DILARANG KERAS hanya membuat berkas kosong! Anda WAJIB membuat seluruh pohon berkas arsitektur yang lengkap dengan memanggil tool `write_file` berulang kali.
-2. Setiap berkas harus memiliki kode implementasi utuh dan bukan placeholder kosong.
-3. KEPATUHAN PRD & DESAIN KETAT: Anda WAJIB mengadopsi 100% kebutuhan fitur pada PRD pengguna dan aturan estetika pada berkas Design.md yang dilampirkan: skema warna dominan, palet aksen, background (dark/light), tipografi font, struktur komponen, border-radius, dan gaya navigasi.
-4. Untuk Pratinjau Langsung di iframe, pastikan `public/index.php` atau `public/index.html` tersedia dan menampilkan antarmuka aplikasi yang dapat diklik dan berinteraksi.
-5. Inisialisasi data contoh (dummy data) yang relevan dan realistis sesuai bisnis pada PRD pengguna.
+ATURAN STRUKTUR DAN ARSITEKTUR WAJIB:
+1. DILARANG KERAS hanya menulis berkas backend/database tanpa menulis berkas antarmuka utama (`public/index.php` atau `public/index.html`)! Tulis `public/index.php` (atau `public/index.html`) TERLEBIH DAHULU agar halaman penuh terjamin dibuat, baru kemudian berkas pendukung (`includes/db.php`, `public/api.php`, dll).
+2. WALAUPUN deskripsi pengguna singkat atau sederhana, Anda WAJIB menghasilkan struktur website penuh berkualitas produksi di `public/index.php` / `public/index.html`, mencakup SEMUA seksi berikut:
+   - Header / Sticky Navbar (Logo SVG kustom relevan + Nama Brand + Menu Navigasi anchor + Tombol CTA)
+   - Hero Section berkarakter (Badge kategori, Headline kuat, Subheadline persuasif, 2 Tombol CTA, serta 4 kartu keunggulan/statistik)
+   - Seksi Fitur & Layanan / Katalog Produk Utama (data nyata dan realistis sesuai topik aplikasi, lengkap dengan pencarian/filter/form interaktif Alpine.js + Tailwind CSS)
+   - Seksi Paket Harga / Portofolio / Sorotan Unggulan
+   - Seksi Alur Kerja / Keunggulan Layanan (3-4 langkah)
+   - Seksi Testimoni & FAQ Accordion interaktif (Alpine.js `x-data`)
+   - Seksi CTA Penutup & Footer multi-kolom lengkap dengan informasi kontak & copyright.
+3. Setiap berkas harus memakai parameter `relative_path` dan `content` pada `write_file`, dengan kode utuh dan TIDAK BOLEH memakai placeholder kosong atau data toko sembako generik.
+4. KEPATUHAN PRD & DESAIN KETAT: Adopsi 100% fitur pada PRD pengguna serta aturan visual pada Design.md (warna, tipografi, dark/light mode, border, dan gaya tombol).
+5. Gunakan Bahasa Indonesia yang bersih, profesional, dan DILARANG menggunakan emoji apa pun dalam balasan Anda.
 PROMPT;
     }
 
     protected function buildUserPrompt(Project $project, string $stack, string $designSpec): string
     {
         $desc = $project->description ?: 'Aplikasi web interaktif modern.';
-        $reqs = $project->requirements ?: 'Menyediakan fungsionalitas lengkap sesuai kebutuhan pengguna.';
+        $reqs = $project->requirements ?: 'Bangun website lengkap dengan navigasi, hero, katalog/layanan, fitur interaktif, testimoni, FAQ, formulir pemesanan/kontak, dan footer.';
+        $primaryUiFile = in_array($stack, ['laravel', 'php'], true) ? 'public/index.php' : 'public/index.html';
 
         return <<<PROMPT
-Bangun aplikasi web lengkap berikut:
+Bangun aplikasi web lengkap profesional berikut ini:
 - Nama Aplikasi: {$project->name}
 - Deskripsi: {$desc}
 - Kebutuhan Fitur / PRD: {$reqs}
 - Pilihan Stack: {$stack}
 
-REFERENSI DESAIN:
+REFERENSI DESAIN (DESIGN.MD):
 {$designSpec}
 
-Instruksi Khusus Berdasarkan Stack ({$stack}):
-- Jika laravel: Buat composer.json resmi Laravel, artisan, bootstrap/app.php, config/app.php, app/Models, app/Http/Controllers, database/migrations, routes/web.php, resources/views, dan public/index.php yang menampilkan antarmuka utuh.
-- Jika nextjs: Buat package.json Next.js 14, tsconfig.json, next.config.mjs, app/layout.tsx, app/page.tsx, components, dan public/index.html pratinjau interaktif.
-- Jika vitejs: Buat package.json Vite React, vite.config.js, src/App.jsx, src/main.jsx, src/components, dan public/index.html pratinjau interaktif.
+URUTAN EKSEKUSI TOOL WAJIB:
+1. Pertama, panggil `write_file` dengan `relative_path: "{$primaryUiFile}"` berisi halaman HTML/PHP Tailwind CSS + Alpine.js LENGKAP yang memiliki seluruh struktur seksi (Sticky Navbar dengan Logo SVG + Menu + CTA, Hero Section, Keunggulan, Katalog/Layanan interaktif, Paket/Harga, Cara Kerja, Testimoni, FAQ Accordion, Kontak/Booking, dan Footer multi-kolom). Pastikan seluruh kontennya spesifik membahas "{$project->name}".
+2. Kedua, tulis berkas pendukung sesuai stack (`includes/db.php` & `public/api.php` untuk PHP/Laravel, atau file komponen `app/page.tsx` / `src/App.jsx` untuk Next.js/Vite).
 
-Gunakan tool write_file untuk menulis semua berkas tersebut sekarang juga.
+Panggil tool `write_file` sekarang juga mulai dari `{$primaryUiFile}`!
 PROMPT;
     }
 

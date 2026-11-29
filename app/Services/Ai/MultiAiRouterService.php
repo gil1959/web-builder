@@ -103,7 +103,7 @@ class MultiAiRouterService
                                     // Untuk pembuatan web riil & coding di studio, berikan performa AI penuh tanpa pemangkasan daya nalar (Full Reasoning)
                                     $genConfig = [
                                         'temperature' => 0.2,
-                                        'maxOutputTokens' => 8192,
+                                        'maxOutputTokens' => 16384,
                                     ];
 
                                     $geminiPayload = [
@@ -211,9 +211,10 @@ class MultiAiRouterService
                                 }
                             }
 
-                            // 2. Endpoint Standar format OpenAI kompatibel (timeout 35 detik)
-                            $payload['model'] = $currentModel;
-                            $endpoint = rtrim($provider->base_url, '/') . '/chat/completions';
+                            // 2. Endpoint Standar format OpenAI kompatibel
+                            $normalizedBase = $this->normalizeBaseUrl($provider->base_url);
+                            $openAiPayload = $this->buildOpenAiChatPayload($currentModel, $formattedMessages, $tools);
+                            $endpoint = rtrim($normalizedBase, '/') . '/chat/completions';
                             if ($isGemini) {
                                 $endpoint .= (str_contains($endpoint, '?') ? '&' : '?') . 'key=' . urlencode($apiKey);
                             }
@@ -229,7 +230,7 @@ class MultiAiRouterService
                                 $requestHttp = $requestHttp->withHeaders(['x-goog-api-key' => $apiKey]);
                             }
 
-                            $response = $requestHttp->post($endpoint, $payload);
+                            $response = $requestHttp->post($endpoint, $openAiPayload);
 
                             if ($response->successful()) {
                                 $data = $response->json();
@@ -374,7 +375,7 @@ class MultiAiRouterService
 
                             $geminiPayload = [
                                 'contents' => $contents,
-                                'generationConfig' => ['temperature' => 0.2, 'maxOutputTokens' => 8192],
+                                'generationConfig' => ['temperature' => 0.2, 'maxOutputTokens' => 16384],
                             ];
                             if (!empty($sysParts)) {
                                 $geminiPayload['systemInstruction'] = ['parts' => $sysParts];
@@ -457,17 +458,10 @@ class MultiAiRouterService
                             ];
                         }
 
-                        $payload = [
-                            'model' => $currentModel,
-                            'messages' => $openaiMessages,
-                            'temperature' => 0.2,
-                        ];
-                        if (!empty($tools)) {
-                            $payload['tools'] = $this->formatOpenAiTools($tools);
-                            $payload['tool_choice'] = 'auto';
-                        }
+                        $normalizedBase = $this->normalizeBaseUrl($provider->base_url);
+                        $payload = $this->buildOpenAiChatPayload($currentModel, $openaiMessages, $tools);
 
-                        $endpoint = rtrim($provider->base_url, '/') . '/chat/completions';
+                        $endpoint = rtrim($normalizedBase, '/') . '/chat/completions';
                         if ($isGemini) {
                             $endpoint .= (str_contains($endpoint, '?') ? '&' : '?') . 'key=' . urlencode($apiKey);
                         }
@@ -537,6 +531,58 @@ class MultiAiRouterService
             'last_error' => "HTTP {$status}: " . substr($body, 0, 150),
             'last_checked_at' => now(),
         ]);
+    }
+
+    private function normalizeBaseUrl(string $baseUrl): string
+    {
+        $clean = rtrim(trim($baseUrl), '/');
+        if ($clean === '') {
+            return $clean;
+        }
+        $lower = strtolower($clean);
+        if (
+            !preg_match('#/v\d+(beta)?(/openai)?$#i', $clean)
+            && (
+                str_contains($lower, 'api.openai.com')
+                || str_contains($lower, 'api.deepseek.com')
+                || str_contains($lower, 'api.anthropic.com')
+                || str_contains($lower, 'api.x.ai')
+                || str_contains($lower, 'api.mistral.ai')
+            )
+        ) {
+            return $clean . '/v1';
+        }
+        return $clean;
+    }
+
+    private function buildOpenAiChatPayload(string $model, array $messages, array $tools = []): array
+    {
+        $lower = strtolower($model);
+        $isNewOrReasoning = str_starts_with($lower, 'gpt-6')
+            || str_starts_with($lower, 'gpt-5')
+            || str_starts_with($lower, 'o1')
+            || str_starts_with($lower, 'o3')
+            || str_starts_with($lower, 'o4')
+            || str_contains($lower, 'codex');
+
+        $payload = [
+            'model' => $model,
+            'messages' => $messages,
+        ];
+
+        if ($isNewOrReasoning) {
+            $payload['max_completion_tokens'] = 16384;
+        } else {
+            $payload['temperature'] = 0.2;
+            $payload['max_tokens'] = 8192;
+        }
+
+        if (!empty($tools)) {
+            $payload['tools'] = $this->formatOpenAiTools($tools);
+            $payload['tool_choice'] = 'auto';
+        }
+
+        return $payload;
     }
 
     private function formatOpenAiTools(array $tools): array

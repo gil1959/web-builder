@@ -55,6 +55,10 @@ class WorkspaceChatController extends Controller
         $hasPort = $port && !in_array($port, [80, 443]);
         $baseDomain = $host . ($hasPort ? ":{$port}" : '');
         $previewUrl = url("/workspaces/{$project->subdomain}");
+        $wildcardEnabled = (bool) config('ai_agent.wildcard_subdomain_enabled', false);
+        $liveUrl = $wildcardEnabled
+            ? "https://{$project->subdomain}." . (config('ai_agent.base_domain') ?: $baseDomain)
+            : url("/live/{$project->subdomain}");
 
         return Inertia::render('Workspace/Builder', [
             'project' => $project,
@@ -62,6 +66,8 @@ class WorkspaceChatController extends Controller
             'initialFiles' => $initialFiles,
             'baseDomain' => $baseDomain,
             'previewUrl' => $previewUrl,
+            'liveUrl' => $liveUrl,
+            'wildcardEnabled' => $wildcardEnabled,
         ]);
     }
 

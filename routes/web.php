@@ -287,9 +287,7 @@ Route::middleware(['auth', 'admin'])->prefix('admin')->name('admin.')->group(fun
     Route::post('/smtp/test', [SmtpSettingsController::class, 'testConnection'])->name('smtp.test');
 });
 
-// 5. Sandbox Workspace Local Preview Route
-Route::get('/workspaces/{subdomain}/{any?}', function (string $subdomain, ?string $any = null) {
-    $project = \App\Models\Project::where('subdomain', $subdomain)->firstOrFail();
+$serveWorkspaceResponse = function (\App\Models\Project $project, ?string $any, string $prefix) {
     $storagePath = $project->absolute_storage_path;
 
     $hasIndexPhp = \Illuminate\Support\Facades\File::exists($storagePath . '/public/index.php');
@@ -297,7 +295,8 @@ Route::get('/workspaces/{subdomain}/{any?}', function (string $subdomain, ?strin
 
     if (!$hasIndexPhp && !$hasIndexHtml) {
         app(\App\Services\Hosting\WorkspaceProvisioner::class)->provision($project);
-        $hasIndexPhp = true;
+        $hasIndexPhp = \Illuminate\Support\Facades\File::exists($storagePath . '/public/index.php');
+        $hasIndexHtml = \Illuminate\Support\Facades\File::exists($storagePath . '/public/index.html');
     }
 
     $isPhpStack = in_array($project->tech_stack, ['laravel', 'php']);
@@ -333,27 +332,28 @@ Route::get('/workspaces/{subdomain}/{any?}', function (string $subdomain, ?strin
         abort(404, "Berkas workspace {$any} tidak ditemukan.");
     }
 
-    $fixPreviewHtml = function (string $html) use ($subdomain) {
+    $cleanPrefix = rtrim($prefix, '/');
+    $fixPreviewHtml = function (string $html) use ($cleanPrefix) {
         if (!str_contains($html, '<base ') && preg_match('/<head[^>]*>/i', $html, $matches)) {
-            $baseTag = "\n    <base href=\"/workspaces/{$subdomain}/\">";
+            $baseTag = "\n    <base href=\"{$cleanPrefix}/\">";
             $html = str_replace($matches[0], $matches[0] . $baseTag, $html);
         }
 
         $html = preg_replace(
             '/(src|href|poster)=([\"\'])\/(uploads|images)\//i',
-            '$1=$2/workspaces/' . $subdomain . '/$3/',
+            '$1=$2' . $cleanPrefix . '/$3/',
             $html
         );
 
         $html = str_replace(
-            "/workspaces/{$subdomain}/public/",
-            "/workspaces/{$subdomain}/",
+            "{$cleanPrefix}/public/",
+            "{$cleanPrefix}/",
             $html
         );
 
         $html = preg_replace(
             '/url\(([\"\']?)\/(uploads|images)\//i',
-            'url($1/workspaces/' . $subdomain . '/$2/',
+            'url($1' . $cleanPrefix . '/$2/',
             $html
         );
 
@@ -410,13 +410,19 @@ Route::get('/workspaces/{subdomain}/{any?}', function (string $subdomain, ?strin
         'Pragma' => 'no-cache',
         'Expires' => '0',
     ]);
+};
+
+// 5. Sandbox Workspace Local Preview Route
+Route::get('/workspaces/{subdomain}/{any?}', function (string $subdomain, ?string $any = null) use ($serveWorkspaceResponse) {
+    $project = \App\Models\Project::where('subdomain', $subdomain)->firstOrFail();
+    return $serveWorkspaceResponse($project, $any, "/workspaces/{$project->subdomain}");
 })->where('any', '.*')->name('workspace.preview');
 
 // 5.1 Fallback Global Route untuk /uploads/{file} dan /images/{file}
 Route::get('/uploads/{file}', function ($file, \Illuminate\Http\Request $request) {
     $cleanFile = basename(urldecode($file));
     $referer = $request->header('referer', '');
-    if (preg_match('/workspaces\/([a-zA-Z0-9_\-]+)/', $referer, $matches)) {
+    if (preg_match('/(?:workspaces|live)\/([a-zA-Z0-9_\-]+)/', $referer, $matches)) {
         $sub = $matches[1];
         $candidate = storage_path("workspaces/{$sub}/public/uploads/{$cleanFile}");
         if (\Illuminate\Support\Facades\File::exists($candidate)) {
@@ -433,7 +439,7 @@ Route::get('/uploads/{file}', function ($file, \Illuminate\Http\Request $request
 Route::get('/images/{file}', function ($file, \Illuminate\Http\Request $request) {
     $cleanFile = basename(urldecode($file));
     $referer = $request->header('referer', '');
-    if (preg_match('/workspaces\/([a-zA-Z0-9_\-]+)/', $referer, $matches)) {
+    if (preg_match('/(?:workspaces|live)\/([a-zA-Z0-9_\-]+)/', $referer, $matches)) {
         $sub = $matches[1];
         $candidate = storage_path("workspaces/{$sub}/public/images/{$cleanFile}");
         if (\Illuminate\Support\Facades\File::exists($candidate)) {
@@ -480,50 +486,11 @@ Route::get('/storage/{path}', function ($path) {
     abort(404, 'Berkas tidak ditemukan.');
 })->where('path', '.*');
 
-// 6. Live Custom Domain & Subdomain Route
-Route::get('/live/{identifier}/{any?}', function (string $identifier, ?string $any = null) {
+// 6. Live Custom Domain & Subdomain Route (Aman HTTPS tanpa perlu Wildcard SSL)
+Route::get('/live/{identifier}/{any?}', function (string $identifier, ?string $any = null) use ($serveWorkspaceResponse) {
     $project = \App\Models\Project::where('custom_domain', $identifier)
         ->orWhere('subdomain', $identifier)
         ->firstOrFail();
 
-    $storagePath = $project->absolute_storage_path;
-    $hasIndexPhp = \Illuminate\Support\Facades\File::exists($storagePath . '/public/index.php');
-    $hasIndexHtml = \Illuminate\Support\Facades\File::exists($storagePath . '/public/index.html');
-
-    if (!$hasIndexPhp && !$hasIndexHtml) {
-        app(\App\Services\Hosting\WorkspaceProvisioner::class)->provision($project);
-        $hasIndexPhp = true;
-    }
-
-    $defaultFile = $hasIndexPhp ? 'index.php' : 'index.html';
-    $rawFile = $storagePath . '/public/' . ($any ?: $defaultFile);
-    $fileToServe = realpath($rawFile) ?: $rawFile;
-
-    if (!\Illuminate\Support\Facades\File::exists($fileToServe)) {
-        abort(404, "Berkas {$any} tidak ditemukan.");
-    }
-
-    if (str_ends_with($fileToServe, '.php')) {
-        ob_start();
-        $currentDir = getcwd();
-        chdir(dirname($fileToServe));
-        try {
-            global $pdo;
-            require $fileToServe;
-            $output = ob_get_clean();
-        } catch (\Throwable $e) {
-            ob_end_clean();
-            throw $e;
-        } finally {
-            chdir($currentDir);
-        }
-        return response($output)->header('Content-Type', 'text/html; charset=UTF-8');
-    }
-
-    if (str_ends_with($fileToServe, '.html')) {
-        return response(\Illuminate\Support\Facades\File::get($fileToServe))
-            ->header('Content-Type', 'text/html; charset=UTF-8');
-    }
-
-    return response()->file($fileToServe);
+    return $serveWorkspaceResponse($project, $any, "/live/{$project->subdomain}");
 })->where('any', '.*')->name('custom_domain.preview');
