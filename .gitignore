@@ -44,4 +44,15 @@ database/*.sqlite
 database/*.sqlite-journal
 database/*.sql
 /vendor.zip
+/composer.phar
+composer.phar
+error_log
+**/error_log
+php_errors.log
+*.bak
+/public/uploads/*
+!/public/uploads/design-templates
+!/public/uploads/design-templates/*
+.DS_Store
+.well-known/
 *.log

@@ -205,7 +205,17 @@ function installVendorViaComposer(string $corePath): array
         return [false, 'composer.json tidak ditemukan di ' . $corePath, ''];
     }
 
-    $composerPhar = $corePath . '/composer.phar';
+    $composerHome = $corePath . '/storage/framework/cache/composer';
+    if (!is_dir($composerHome)) {
+        @mkdir($composerHome, 0755, true);
+    }
+
+    // Simpan composer.phar di storage/framework/cache/composer (ter-ignore Git) agar root repo cPanel tetap bersih
+    $legacyPhar = $corePath . '/composer.phar';
+    if (is_file($legacyPhar)) {
+        @unlink($legacyPhar);
+    }
+    $composerPhar = $composerHome . '/composer.phar';
     $logLines = [];
 
     if (!is_file($composerPhar) || filesize($composerPhar) < 500000) {
@@ -245,17 +255,13 @@ function installVendorViaComposer(string $corePath): array
         }
 
         if (@file_put_contents($composerPhar, $pharBytes) === false) {
-            return [false, "Gagal menulis composer.phar ke {$corePath}.", ''];
+            return [false, "Gagal menulis composer.phar ke {$composerPhar}.", ''];
         }
-        $logLines[] = 'Berhasil mengunduh composer.phar (' . round(strlen($pharBytes) / 1024 / 1024, 2) . ' MB).';
+        $logLines[] = 'Berhasil mengunduh composer.phar ke cache storage (' . round(strlen($pharBytes) / 1024 / 1024, 2) . ' MB).';
     } else {
         $logLines[] = 'Menggunakan composer.phar yang sudah ada di ' . $composerPhar;
     }
 
-    $composerHome = $corePath . '/storage/framework/cache/composer';
-    if (!is_dir($composerHome)) {
-        @mkdir($composerHome, 0755, true);
-    }
     putenv('COMPOSER_HOME=' . $composerHome);
     putenv('COMPOSER_ALLOW_SUPERUSER=1');
     putenv('COMPOSER_MEMORY_LIMIT=-1');
@@ -432,11 +438,19 @@ if (isset($_REQUEST['key'])) {
 $isAuthenticated = ($configuredKey !== '' && !empty($_SESSION['deploy_auth_key']) && hash_equals($configuredKey, (string) $_SESSION['deploy_auth_key']));
 
 // Self-destruct sebelum HTML jika diminta dan terautentikasi
+// Lindungi sumber terlacak Git (core/public/deploy-setup.php) agar repo cPanel tidak berstatus dirty saat deploy berikutnya
 if ($isAuthenticated && ($_POST['action'] ?? '') === 'self_destruct') {
+    $selfReal = @realpath(__FILE__);
+    $repoSelfReal = $corePath ? @realpath($corePath . '/public/deploy-setup.php') : false;
+    if ($selfReal && $repoSelfReal && $selfReal === $repoSelfReal) {
+        header('Content-Type: text/html; charset=UTF-8');
+        echo '<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Installer Dilindungi</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.box{max-width:560px;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:28px}</style></head><body><div class="box"><h2>File Sumber Repositori Dilindungi</h2><p>Skrip ini berada langsung di dalam repositori Git (<code>' . e($selfReal) . '</code>), sehingga tidak dihapus agar fitur Deploy cPanel tidak gagal akibat perubahan terlacak. Cukup kosongkan <code>DEPLOY_SETUP_KEY=</code> di file <code>.env</code> untuk menonaktifkan akses installer.</p><p><a href="/" style="color:#38bdf8">Buka Halaman Utama</a></p></div></body></html>';
+        exit;
+    }
     $deletedSelf = @unlink(__FILE__);
     if ($deletedSelf) {
         header('Content-Type: text/html; charset=UTF-8');
-        echo '<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Installer Dihapus</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.box{max-width:520px;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:28px}</style></head><body><div class="box"><h2>Berkas deploy-setup.php telah dihapus</h2><p>Demi keamanan, skrip installer sudah dihapus permanen dari folder publik Anda. Jangan lupa kosongkan juga <code>DEPLOY_SETUP_KEY=</code> di file <code>.env</code>.</p><p><a href="/" style="color:#38bdf8">Buka Halaman Utama</a></p></div></body></html>';
+        echo '<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Installer Dihapus</title><style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.box{max-width:520px;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:28px}</style></head><body><div class="box"><h2>Berkas deploy-setup.php telah dihapus</h2><p>Demi keamanan, skrip installer di folder publik telah dihapus. Jangan lupa kosongkan juga <code>DEPLOY_SETUP_KEY=</code> di file <code>.env</code>.</p><p><a href="/" style="color:#38bdf8">Buka Halaman Utama</a></p></div></body></html>';
         exit;
     }
 }
