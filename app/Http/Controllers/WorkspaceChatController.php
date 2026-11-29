@@ -224,6 +224,18 @@ class WorkspaceChatController extends Controller
 
                 $execResult = $toolExecutor->executeToolCall($project, $funcName, $args);
 
+                if (in_array($funcName, ['write_file', 'patch_file'], true) && ($execResult['status'] ?? '') === 'success') {
+                    $writtenFile = $execResult['file'] ?? ($args['relative_path'] ?? '');
+                    if ($writtenFile !== '' && str_ends_with(strtolower($writtenFile), '.php')) {
+                        $phpValidation = app(\App\Services\Hosting\WorkspacePhpRunner::class)
+                            ->validatePhpFile($project, $writtenFile);
+                        if (!($phpValidation['ok'] ?? true)) {
+                            $execResult['php_validation_error'] = $phpValidation['error'];
+                            $execResult['action_required'] = 'Berkas PHP gagal dijalankan. WAJIB segera perbaiki error ini dengan write_file atau patch_file sebelum menjawab pengguna.';
+                        }
+                    }
+                }
+
                 $entry = [
                     'call_id' => $call['id'] ?? null,
                     'tool'    => $funcName,

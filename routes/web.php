@@ -287,7 +287,7 @@ Route::middleware(['auth', 'admin'])->prefix('admin')->name('admin.')->group(fun
     Route::post('/smtp/test', [SmtpSettingsController::class, 'testConnection'])->name('smtp.test');
 });
 
-$serveWorkspaceResponse = function (\App\Models\Project $project, ?string $any, string $prefix) {
+$serveWorkspaceResponse = function (\App\Models\Project $project, ?string $any, string $prefix, bool $isPreviewContext = false) {
     $storagePath = $project->absolute_storage_path;
 
     $hasIndexPhp = \Illuminate\Support\Facades\File::exists($storagePath . '/public/index.php');
@@ -361,37 +361,8 @@ $serveWorkspaceResponse = function (\App\Models\Project $project, ?string $any, 
     };
 
     if (str_ends_with($fileToServe, '.php')) {
-        $includesDb = $storagePath . '/includes/db.php';
-        if (!\Illuminate\Support\Facades\File::exists($includesDb)) {
-            \Illuminate\Support\Facades\File::ensureDirectoryExists($storagePath . '/includes');
-            \Illuminate\Support\Facades\File::ensureDirectoryExists($storagePath . '/database');
-            $dbPath = $storagePath . '/database/database.sqlite';
-            if (!file_exists($dbPath)) { @touch($dbPath); }
-            $stub = "<?php\n\$pdo = null;\ntry {\n    \$pdo = new PDO('sqlite:' . __DIR__ . '/../database/database.sqlite');\n    \$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);\n} catch (Exception \$e) {}\n";
-            \Illuminate\Support\Facades\File::put($includesDb, $stub);
-        }
-
-        ob_start();
-        $currentDir = getcwd();
-        chdir(dirname($fileToServe));
-        try {
-            global $pdo;
-            require $fileToServe;
-            $output = ob_get_clean();
-        } catch (\Throwable $e) {
-            ob_end_clean();
-            throw $e;
-        } finally {
-            chdir($currentDir);
-        }
-
-        $output = $fixPreviewHtml($output);
-
-        return response($output)
-            ->header('Content-Type', 'text/html; charset=UTF-8')
-            ->header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0')
-            ->header('Pragma', 'no-cache')
-            ->header('Expires', '0');
+        return app(\App\Services\Hosting\WorkspacePhpRunner::class)
+            ->execute($project, $fileToServe, $isPreviewContext, $fixPreviewHtml);
     }
 
     if (str_ends_with($fileToServe, '.html')) {
@@ -413,9 +384,9 @@ $serveWorkspaceResponse = function (\App\Models\Project $project, ?string $any, 
 };
 
 // 5. Sandbox Workspace Local Preview Route
-Route::get('/workspaces/{subdomain}/{any?}', function (string $subdomain, ?string $any = null) use ($serveWorkspaceResponse) {
+Route::match(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'], '/workspaces/{subdomain}/{any?}', function (string $subdomain, ?string $any = null) use ($serveWorkspaceResponse) {
     $project = \App\Models\Project::where('subdomain', $subdomain)->firstOrFail();
-    return $serveWorkspaceResponse($project, $any, "/workspaces/{$project->subdomain}");
+    return $serveWorkspaceResponse($project, $any, "/workspaces/{$project->subdomain}", true);
 })->where('any', '.*')->name('workspace.preview');
 
 // 5.1 Fallback Global Route untuk /uploads/{file} dan /images/{file}
@@ -487,10 +458,10 @@ Route::get('/storage/{path}', function ($path) {
 })->where('path', '.*');
 
 // 6. Live Custom Domain & Subdomain Route (Aman HTTPS tanpa perlu Wildcard SSL)
-Route::get('/live/{identifier}/{any?}', function (string $identifier, ?string $any = null) use ($serveWorkspaceResponse) {
+Route::match(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'], '/live/{identifier}/{any?}', function (string $identifier, ?string $any = null) use ($serveWorkspaceResponse) {
     $project = \App\Models\Project::where('custom_domain', $identifier)
         ->orWhere('subdomain', $identifier)
         ->firstOrFail();
 
-    return $serveWorkspaceResponse($project, $any, "/live/{$project->subdomain}");
+    return $serveWorkspaceResponse($project, $any, "/live/{$project->subdomain}", false);
 })->where('any', '.*')->name('custom_domain.preview');

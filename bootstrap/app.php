@@ -34,6 +34,8 @@ return Application::configure(basePath: dirname(__DIR__))
             'projects/*',
             'workspace/*',
             'workspace/*/chat',
+            'workspaces/*',
+            'live/*',
             'admin/ai-providers/test-connection',
             'admin/ai-providers/fetch-live-models',
             'admin/smtp/test',

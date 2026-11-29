@@ -1860,4 +1860,235 @@ class PlatformTest extends TestCase
             @unlink($aabOut);
         }
     }
+
+    public function test_workspace_php_handles_warnings_and_db_path_without_500(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $subdomain = 'twarn' . substr(uniqid(), -6);
+
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Toko Kos Aman',
+            'subdomain' => $subdomain,
+            'storage_path' => 'workspaces/' . $subdomain,
+            'tech_stack' => 'php',
+            'status' => 'active',
+        ]);
+
+        try {
+            $pubDir = $project->absolute_storage_path . '/public';
+            \Illuminate\Support\Facades\File::ensureDirectoryExists($pubDir);
+
+            // Sengaja tulis pola PHP yang sering dibuat AI: session_start, undefined array key, null htmlspecialchars, dan ../db/database.sqlite
+            $phpCode = <<<'PHP'
+<?php
+@session_start();
+$q = $_GET['undefined_key'];
+$label = htmlspecialchars(null);
+$localPdo = new PDO('sqlite:' . __DIR__ . '/../db/database.sqlite');
+$localPdo->exec('CREATE TABLE IF NOT EXISTS kamars (id INTEGER PRIMARY KEY, nama TEXT)');
+?>
+<!doctype html>
+<html lang="id">
+<head><meta charset="utf-8"><title>Toko Kos Aman</title></head>
+<body><h1>Kamar Kos Tersedia</h1><p>Status OK <?= $q ?> <?= $label ?></p></body>
+</html>
+PHP;
+            \Illuminate\Support\Facades\File::put($pubDir . '/index.php', $phpCode);
+
+            $previewRes = $this->get('/workspaces/' . $subdomain);
+            $previewRes->assertStatus(200);
+            $previewRes->assertSee('Kamar Kos Tersedia');
+
+            $liveRes = $this->get('/live/' . $subdomain);
+            $liveRes->assertStatus(200);
+            $liveRes->assertSee('Kamar Kos Tersedia');
+        } finally {
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+        }
+    }
+
+    public function test_workspace_php_fatal_error_renders_clean_diagnostic_in_preview_and_safe_error_in_live(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $subdomain = 'tperr' . substr(uniqid(), -6);
+
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Toko Kos Error',
+            'subdomain' => $subdomain,
+            'storage_path' => 'workspaces/' . $subdomain,
+            'tech_stack' => 'php',
+            'status' => 'active',
+        ]);
+
+        try {
+            $pubDir = $project->absolute_storage_path . '/public';
+            \Illuminate\Support\Facades\File::ensureDirectoryExists($pubDir);
+
+            // 1. Runtime PDOException (tabel belum dibuat)
+            \Illuminate\Support\Facades\File::put($pubDir . '/index.php', "<?php\nrequire __DIR__ . '/../includes/db.php';\n\$pdo->query('SELECT * FROM rooms');\n");
+
+            $previewRes = $this->get('/workspaces/' . $subdomain);
+            $previewRes->assertStatus(200);
+            $previewRes->assertSee('Kendala Kode PHP Terdeteksi');
+            $previewRes->assertSee('no such table: rooms');
+            $previewRes->assertDontSee('SERVER ERROR');
+
+            $liveRes = $this->get('/live/' . $subdomain);
+            $liveRes->assertStatus(500);
+            $liveRes->assertSee('Halaman Sedang Dalam Perbaikan');
+            $liveRes->assertDontSee($project->absolute_storage_path);
+
+            // 2. ParseError sintaks PHP
+            \Illuminate\Support\Facades\File::put($pubDir . '/index.php', "<?php\n\$broken = ;\n");
+
+            $parsePreview = $this->get('/workspaces/' . $subdomain);
+            $parsePreview->assertStatus(200);
+            $parsePreview->assertSee('Kendala Kode PHP Terdeteksi');
+            $parsePreview->assertDontSee('SERVER ERROR');
+        } finally {
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+        }
+    }
+
+    public function test_workspace_post_api_php_returns_json_without_csrf_or_method_error(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $subdomain = 'tapi' . substr(uniqid(), -6);
+
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'API Test App',
+            'subdomain' => $subdomain,
+            'storage_path' => 'workspaces/' . $subdomain,
+            'tech_stack' => 'php',
+            'status' => 'active',
+        ]);
+
+        try {
+            $pubDir = $project->absolute_storage_path . '/public';
+            \Illuminate\Support\Facades\File::ensureDirectoryExists($pubDir);
+            \Illuminate\Support\Facades\File::put($pubDir . '/index.php', "<!doctype html><html><body>OK</body></html>");
+            \Illuminate\Support\Facades\File::put(
+                $pubDir . '/api.php',
+                "<?php\necho json_encode(['ok' => true, 'method' => \$_SERVER['REQUEST_METHOD']]);\n"
+            );
+
+            $res = $this->post('/workspaces/' . $subdomain . '/api.php', ['item' => 'kos']);
+            $res->assertStatus(200);
+            $this->assertStringContainsString('application/json', (string) $res->headers->get('Content-Type'));
+            $res->assertExactJson(['ok' => true, 'method' => 'POST']);
+            $this->assertStringNotContainsString('<base ', (string) $res->getContent());
+        } finally {
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+        }
+    }
+
+    public function test_project_generator_auto_repairs_broken_php_on_validation_failure(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro', 'ai_credits' => 50000]);
+        $subdomain = 'trepair' . substr(uniqid(), -6);
+
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Toko Kos Repair',
+            'subdomain' => $subdomain,
+            'storage_path' => 'workspaces/' . $subdomain,
+            'description' => 'Aplikasi manajemen kamar kos modern',
+            'requirements' => 'Daftar kamar kos dan formulir booking',
+            'tech_stack' => 'php',
+            'status' => 'generating',
+        ]);
+
+        try {
+            $brokenPhp = <<<'PHP'
+<?php
+require_once __DIR__ . '/../includes/nonexistent.php';
+?>
+<!doctype html>
+<html lang="id"><head><meta charset="utf-8"><title>Toko Kos Repair</title></head><body><header><nav>Toko Kos Repair</nav></header><main><section><h1>Toko Kos Repair</h1><p>Halaman manajemen kamar kos modern dengan fasilitas lengkap, akses keamanan 24 jam, dan layanan booking kamar secara online yang masih memerlukan perbaikan require.</p></section></main><footer><p>Kontak Admin Kos</p></footer></body></html>
+PHP;
+
+            $fixedPhp = <<<'PHP'
+<?php
+require_once __DIR__ . '/../includes/db.php';
+try {
+    $pdo?->exec('CREATE TABLE IF NOT EXISTS kamars (id INTEGER PRIMARY KEY AUTOINCREMENT, nama TEXT)');
+} catch (Throwable $e) {}
+?>
+<!doctype html>
+<html lang="id"><head><meta charset="utf-8"><title>Toko Kos Repair</title></head><body><header><nav>Toko Kos Repair</nav></header><main><section><h1>Toko Kos Repair Fixed</h1><p>Daftar kamar kos nyaman dan fasilitas lengkap siap huni.</p></section></main><footer><p>Kontak Admin Kos</p></footer></body></html>
+PHP;
+
+            $capturedRepairError = null;
+            $mockRouter = \Mockery::mock(\App\Services\Ai\MultiAiRouterService::class);
+            $mockRouter->shouldReceive('chatWithFailover')->once()->andReturn([
+                'provider_id' => 1,
+                'provider_used' => 'Mock AI',
+                'model_used' => 'gemini-3.5-flash-lite',
+                'usage' => ['total_tokens' => 500],
+                'message' => [
+                    'content' => 'File ditulis.',
+                    'tool_calls' => [[
+                        'id' => 'call_broken_1',
+                        'function' => [
+                            'name' => 'write_file',
+                            'arguments' => json_encode([
+                                'relative_path' => 'public/index.php',
+                                'content' => $brokenPhp,
+                            ]),
+                        ],
+                    ]],
+                ],
+            ]);
+
+            $mockRouter->shouldReceive('chatWithToolResults')->once()->andReturnUsing(
+                function ($messages, $tools, $systemPrompt, $toolCalls, $toolResults) use (&$capturedRepairError, $fixedPhp) {
+                    $capturedRepairError = $toolResults[0]['result']['php_validation_error'] ?? null;
+
+                    return [
+                        'provider_id' => 1,
+                        'provider_used' => 'Mock AI',
+                        'model_used' => 'gemini-3.5-flash-lite',
+                        'usage' => ['total_tokens' => 600],
+                        'message' => [
+                            'content' => 'Berkas public/index.php berhasil diperbaiki.',
+                            'tool_calls' => [[
+                                'id' => 'call_fixed_2',
+                                'function' => [
+                                    'name' => 'write_file',
+                                    'arguments' => json_encode([
+                                        'relative_path' => 'public/index.php',
+                                        'content' => $fixedPhp,
+                                    ]),
+                                ],
+                            ]],
+                        ],
+                    ];
+                }
+            );
+
+            $generator = new \App\Services\Ai\ProjectGeneratorService(
+                $mockRouter,
+                new \App\Services\Ai\WorkspaceToolExecutor()
+            );
+
+            $res = $generator->generate($project);
+            $this->assertEquals('success', $res['status']);
+            $this->assertNotEmpty($capturedRepairError);
+            $this->assertStringContainsString('nonexistent.php', $capturedRepairError);
+
+            $previewRes = $this->get('/workspaces/' . $subdomain);
+            $previewRes->assertStatus(200);
+            $previewRes->assertSee('Toko Kos Repair Fixed');
+        } finally {
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+        }
+    }
 }

@@ -12,36 +12,7 @@ class WorkspaceProvisioner
     public function provision(Project $project): void
     {
         $dir = $project->absolute_storage_path;
-        File::ensureDirectoryExists("{$dir}/public");
-        File::ensureDirectoryExists("{$dir}/includes");
-        File::ensureDirectoryExists("{$dir}/db");
-        File::ensureDirectoryExists("{$dir}/database");
-
-        // Pastikan includes/db.php dan file SQLite tersedia untuk proyek PHP
-        $dbPhp = <<<'PHP'
-<?php
-global $pdo;
-$dbPath = __DIR__ . '/../database/database.sqlite';
-if (!is_dir(dirname($dbPath))) {
-    @mkdir(dirname($dbPath), 0775, true);
-}
-if (!isset($pdo) || !($pdo instanceof PDO)) {
-    try {
-        $pdo = new PDO("sqlite:" . $dbPath);
-        $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-    } catch (PDOException $e) {
-        $pdo = null;
-    }
-}
-$GLOBALS['pdo'] = $pdo;
-PHP;
-        if (!File::exists("{$dir}/includes/db.php")) {
-            File::put("{$dir}/includes/db.php", $dbPhp);
-        }
-        $dbFile = "{$dir}/database/database.sqlite";
-        if (!File::exists($dbFile)) {
-            @touch($dbFile);
-        }
+        app(WorkspacePhpRunner::class)->ensureWorkspaceEnvironment($project);
 
         $hasPhp = File::exists("{$dir}/public/index.php");
         $hasHtml = File::exists("{$dir}/public/index.html");

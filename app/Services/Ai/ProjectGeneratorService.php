@@ -24,35 +24,7 @@ class ProjectGeneratorService
 
         $storageDir = $project->absolute_storage_path;
         File::ensureDirectoryExists($storageDir);
-        File::ensureDirectoryExists("{$storageDir}/public");
-        File::ensureDirectoryExists("{$storageDir}/includes");
-        File::ensureDirectoryExists("{$storageDir}/database");
-
-        // Pre-inisialisasi database SQLite dan includes/db.php agar kode PHP dari AI langsung siap pakai
-        $dbFile = "{$storageDir}/database/database.sqlite";
-        if (!File::exists($dbFile)) {
-            @touch($dbFile);
-        }
-        if (!File::exists("{$storageDir}/includes/db.php")) {
-            $dbHelper = <<<'PHP'
-<?php
-global $pdo;
-$dbPath = __DIR__ . '/../database/database.sqlite';
-if (!is_dir(dirname($dbPath))) {
-    @mkdir(dirname($dbPath), 0775, true);
-}
-if (!isset($pdo) || !($pdo instanceof PDO)) {
-    try {
-        $pdo = new PDO('sqlite:' . $dbPath);
-        $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-    } catch (PDOException $e) {
-        $pdo = null;
-    }
-}
-$GLOBALS['pdo'] = $pdo;
-PHP;
-            File::put("{$storageDir}/includes/db.php", $dbHelper);
-        }
+        app(\App\Services\Hosting\WorkspacePhpRunner::class)->ensureWorkspaceEnvironment($project);
 
         $designSpec = $this->resolveDesignSpec($project);
         $stack = $project->tech_stack ?: 'laravel';
@@ -97,6 +69,22 @@ PHP;
             return false;
         };
 
+        $validatePrimaryFrontend = function () use ($project, $storageDir, $stack): array {
+            $isPhpStack = in_array($stack, ['laravel', 'php'], true);
+            $hasPhp = File::exists("{$storageDir}/public/index.php");
+            $hasHtml = File::exists("{$storageDir}/public/index.html");
+
+            $activeRel = $isPhpStack
+                ? ($hasPhp ? 'public/index.php' : 'public/index.html')
+                : ($hasHtml ? 'public/index.html' : ($hasPhp ? 'public/index.php' : 'public/index.html'));
+
+            if (str_ends_with($activeRel, '.php') && File::exists("{$storageDir}/{$activeRel}")) {
+                return app(\App\Services\Hosting\WorkspacePhpRunner::class)->validatePhpFile($project, $activeRel);
+            }
+
+            return ['ok' => true, 'error' => null];
+        };
+
         $excludedModels = [];
         $maxModelFailovers = 3;
         $lastProviderUsed = '';
@@ -112,7 +100,7 @@ PHP;
             $lastProviderUsed = $providerUsed;
             $tokensDeducted += (int) ($aiResponse['usage']['total_tokens'] ?? 1500);
 
-            $maxRounds = 4;
+            $maxRounds = 6;
             $round = 0;
             $currentResponse = $aiResponse;
             $convHistory = $messages;
@@ -197,8 +185,51 @@ PHP;
                     }
 
                     if ($hasUsableFrontend()) {
-                        $aiSuccess = true;
-                        break 2;
+                        $phpValidation = $validatePrimaryFrontend();
+                        if ($phpValidation['ok'] ?? false) {
+                            $aiSuccess = true;
+                            break 2;
+                        }
+
+                        \Illuminate\Support\Facades\Log::warning('ProjectGeneratorService mendeteksi error PHP pada hasil generate, meminta AI memperbaiki.', [
+                            'project_id' => $project->id,
+                            'round' => $round,
+                            'error' => $phpValidation['error'] ?? 'Unknown PHP error',
+                        ]);
+
+                        if ($round < $maxRounds) {
+                            $repairInstruction = "PERINGATAN VERIFIKASI OTOMATIS: Berkas public/index.php gagal dijalankan dengan error berikut: {$phpValidation['error']}. WAJIB segera perbaiki public/index.php (dan buat berkas pendukung seperti includes/db.php dengan CREATE TABLE IF NOT EXISTS jika error database) menggunakan write_file SEKARANG agar halaman berjalan 200 OK tanpa error!";
+
+                            if (!empty($toolCalls) && !empty($toolResultsThisRound)) {
+                                $lastIdx = count($toolResultsThisRound) - 1;
+                                if ($lastIdx >= 0 && is_array($toolResultsThisRound[$lastIdx]['result'])) {
+                                    $toolResultsThisRound[$lastIdx]['result']['php_validation_error'] = $phpValidation['error'];
+                                    $toolResultsThisRound[$lastIdx]['result']['next_required_step'] = $repairInstruction;
+                                }
+
+                                $currentResponse = $this->aiRouter->chatWithToolResults(
+                                    $convHistory,
+                                    $tools,
+                                    $systemPrompt,
+                                    $toolCalls,
+                                    $toolResultsThisRound
+                                );
+                                $tokensDeducted += (int) ($currentResponse['usage']['total_tokens'] ?? 0);
+                            } else {
+                                if (trim($text) !== '') {
+                                    $convHistory[] = ['role' => 'assistant', 'content' => $text];
+                                }
+                                $convHistory[] = ['role' => 'user', 'content' => $repairInstruction];
+                                $currentResponse = empty($excludedModels)
+                                    ? $this->aiRouter->chatWithFailover($convHistory, $tools, $systemPrompt)
+                                    : $this->aiRouter->chatWithFailover($convHistory, $tools, $systemPrompt, [], $excludedModels);
+                                $tokensDeducted += (int) ($currentResponse['usage']['total_tokens'] ?? 0);
+                            }
+
+                            continue;
+                        }
+
+                        break;
                     }
 
                     // Jika belum ada frontend utuh & AI memanggil tool, minta AI melanjutkan penulisan berkas antarmuka utama
@@ -669,7 +700,12 @@ ATURAN STRUKTUR DAN ARSITEKTUR WAJIB:
    - Seksi CTA Penutup & Footer multi-kolom lengkap dengan informasi kontak & copyright.
 3. Setiap berkas harus memakai parameter `relative_path` dan `content` pada `write_file`, dengan kode utuh dan TIDAK BOLEH memakai placeholder kosong atau data toko sembako generik.
 4. KEPATUHAN PRD & DESAIN KETAT: Adopsi 100% fitur pada PRD pengguna serta aturan visual pada Design.md (warna, tipografi, dark/light mode, border, dan gaya tombol).
-5. Gunakan Bahasa Indonesia yang bersih, profesional, dan DILARANG menggunakan emoji apa pun dalam balasan Anda.
+5. KEAMANAN RUNTIME PHP 8.3 & SQLITE WAJIB:
+   - Pastikan `public/index.php` langsung bisa dijalankan mandiri (200 OK) tanpa error.
+   - DILARANG melakukan `require`/`require_once` ke berkas lokal yang belum Anda tulis dengan `write_file` (hanya `../includes/db.php` yang sudah disediakan otomatis).
+   - Semua query SQLite wajib diawali `CREATE TABLE IF NOT EXISTS` dan dibungkus blok `try { ... } catch (\Throwable \$e) {}` agar tidak pernah memicu PDOException saat pertama kali dibuka.
+   - Gunakan `if (session_status() === PHP_SESSION_NONE && !headers_sent()) { @session_start(); }`, jangan pernah memanggil `exit`/`die` di level atas `public/index.php`, dan selalu pakai null-coalescing (`?? ''`) untuk array/superglobal.
+6. Gunakan Bahasa Indonesia yang bersih, profesional, dan DILARANG menggunakan emoji apa pun dalam balasan Anda.
 PROMPT;
     }
 

@@ -71,18 +71,9 @@ class WorkspaceToolExecutor
             }
         }
 
-        // Jika file PHP membutuhkan includes/db.php, pastikan filenya ada secara otomatis
-        if (str_ends_with($relativePath, '.php') && str_contains($content, 'includes/db.php')) {
-            $incDb = $project->absolute_storage_path . '/includes/db.php';
-            if (!File::exists($incDb)) {
-                File::ensureDirectoryExists(dirname($incDb));
-                File::ensureDirectoryExists($project->absolute_storage_path . '/database');
-                $dbPath = $project->absolute_storage_path . '/database/database.sqlite';
-                if (!file_exists($dbPath)) {
-                    @touch($dbPath);
-                }
-                File::put($incDb, "<?php\n\$pdo = null;\ntry {\n    \$pdo = new PDO('sqlite:' . __DIR__ . '/../database/database.sqlite');\n    \$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);\n} catch (Exception \$e) {}\n");
-            }
+        // Jika file PHP ditulis, pastikan seluruh lingkungan database & helper includes/db.php tersedia otomatis
+        if (str_ends_with(strtolower($relativePath), '.php')) {
+            app(\App\Services\Hosting\WorkspacePhpRunner::class)->ensureWorkspaceEnvironment($project);
         }
 
         File::ensureDirectoryExists(dirname($safePath));
@@ -134,7 +125,10 @@ class WorkspaceToolExecutor
      */
     public function executeSqlite(Project $project, string $sql): array
     {
-        $dbPath = $project->absolute_storage_path . '/db/database.sqlite';
+        $runner = app(\App\Services\Hosting\WorkspacePhpRunner::class);
+        $runner->ensureWorkspaceEnvironment($project);
+
+        $dbPath = $project->absolute_storage_path . '/database/database.sqlite';
         File::ensureDirectoryExists(dirname($dbPath));
 
         try {
@@ -163,7 +157,7 @@ class WorkspaceToolExecutor
     }
 
     /**
-     * Verifikasi sintaks seluruh berkas PHP dalam workspace proyek.
+     * Verifikasi sintaks seluruh berkas PHP dalam workspace proyek (pure-PHP, tanpa exec).
      */
     public function verifyPhpSyntax(Project $project): array
     {
@@ -172,18 +166,21 @@ class WorkspaceToolExecutor
             return ['status' => 'error', 'message' => 'Direktori workspace belum dibuat.'];
         }
 
+        $runner = app(\App\Services\Hosting\WorkspacePhpRunner::class);
+        $workspaceNorm = rtrim(str_replace('\\', '/', $workspaceDir), '/') . '/';
         $files = File::allFiles($workspaceDir);
         $errors = [];
 
         foreach ($files as $file) {
             if ($file->getExtension() === 'php') {
-                $output = [];
-                $returnCode = 0;
-                $cmd = "php -l " . escapeshellarg($file->getPathname());
-                exec($cmd, $output, $returnCode);
+                $fileNorm = str_replace('\\', '/', $file->getPathname());
+                $relPath = str_starts_with($fileNorm, $workspaceNorm)
+                    ? substr($fileNorm, strlen($workspaceNorm))
+                    : str_replace('\\', '/', $file->getRelativePathname());
 
-                if ($returnCode !== 0) {
-                    $errors[] = implode("\n", $output);
+                $validation = $runner->validatePhpFile($project, $relPath);
+                if (!($validation['ok'] ?? false) && !empty($validation['error'])) {
+                    $errors[] = $validation['error'];
                 }
             }
         }
@@ -197,7 +194,7 @@ class WorkspaceToolExecutor
 
         return [
             'status' => 'success',
-            'message' => 'Sintaks seluruh berkas PHP valid.',
+            'message' => 'Sintaks dan eksekusi awal seluruh berkas PHP valid.',
         ];
     }
 

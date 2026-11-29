@@ -92,33 +92,8 @@ class ServeCustomDomainOrSubdomain
         }
 
         if (str_ends_with($fileToServe, '.php')) {
-            $includesDb = $storagePath . '/includes/db.php';
-            if (!File::exists($includesDb)) {
-                File::ensureDirectoryExists($storagePath . '/includes');
-                File::ensureDirectoryExists($storagePath . '/database');
-                $dbPath = $storagePath . '/database/database.sqlite';
-                if (!file_exists($dbPath)) { @touch($dbPath); }
-                $stub = "<?php\n\$pdo = null;\ntry {\n    \$pdo = new PDO('sqlite:' . __DIR__ . '/../database/database.sqlite');\n    \$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);\n} catch (Exception \$e) {}\n";
-                File::put($includesDb, $stub);
-            }
-
-            ob_start();
-            $currentDir = getcwd();
-            chdir(dirname($fileToServe));
-            try {
-                global $pdo;
-                require $fileToServe;
-                $output = ob_get_clean();
-            } catch (\Throwable $e) {
-                ob_end_clean();
-                throw $e;
-            } finally {
-                chdir($currentDir);
-            }
-
-            return response($output)
-                ->header('Content-Type', 'text/html; charset=UTF-8')
-                ->header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+            return app(\App\Services\Hosting\WorkspacePhpRunner::class)
+                ->execute($project, $fileToServe, false);
         }
 
         if (str_ends_with($fileToServe, '.html')) {
