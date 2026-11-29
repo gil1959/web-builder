@@ -1,6 +1,10 @@
 ---
 deployment:
   tasks:
-    - export DEPLOYPATH=$HOME/public_html
-    - /bin/mkdir -p "$DEPLOYPATH"
-    - /bin/cp -R public/. "$DEPLOYPATH/"
+    - export COREPATH=$HOME/web-builder-core
+    - export PUBLICPATH=$HOME/public_html
+    - /bin/mkdir -p "$COREPATH" "$COREPATH/storage/app/public" "$COREPATH/storage/framework/cache/data" "$COREPATH/storage/framework/sessions" "$COREPATH/storage/framework/views" "$COREPATH/storage/logs" "$COREPATH/storage/workspaces" "$COREPATH/storage/builds" "$COREPATH/bootstrap/cache" "$PUBLICPATH"
+    - 'if [ "$(pwd)" != "$COREPATH" ]; then /bin/cp -R app bootstrap config database resources routes "$COREPATH/"; /bin/cp artisan composer.json composer.lock "$COREPATH/"; /bin/cp -R storage/app/public/. "$COREPATH/storage/app/public/"; fi'
+    - /bin/rm -f "$COREPATH/bootstrap/cache/config.php" "$COREPATH/bootstrap/cache/routes-v7.php" "$COREPATH/bootstrap/cache/packages.php" "$COREPATH/bootstrap/cache/services.php"
+    - /bin/rm -rf "$PUBLICPATH/build"
+    - /bin/cp -R public/. "$PUBLICPATH/"
