@@ -98,13 +98,31 @@ class ProjectController extends Controller
         $validated = $request->validate([
             'name' => 'required|string|max:100',
             'subdomain' => 'nullable|string|max:50|alpha_dash|unique:projects,subdomain',
-            'description' => 'required|string|max:2000',
-            'requirements' => 'nullable|string|max:10000',
+            'description' => 'required|string|max:5000',
+            'requirements' => 'nullable|string|max:100000',
             'tech_stack' => 'required|string|in:laravel,nextjs,vitejs',
             'design_template_id' => 'nullable|exists:design_templates,id',
-            'custom_design_md' => 'nullable|string|max:50000',
-            'custom_design_md_file' => 'nullable|file|mimes:md,txt,markdown|max:5120',
-            'prd_file' => 'nullable|file|mimes:txt,md,pdf,doc,docx|max:5120',
+            'custom_design_md' => 'nullable|string|max:100000',
+            'custom_design_md_file' => [
+                'nullable',
+                'file',
+                'max:10240',
+                function ($attribute, $value, $fail) {
+                    if ($value && !in_array(strtolower($value->getClientOriginalExtension()), ['md', 'markdown', 'txt'], true)) {
+                        $fail('Berkas Design.md harus berformat .md, .markdown, atau .txt.');
+                    }
+                },
+            ],
+            'prd_file' => [
+                'nullable',
+                'file',
+                'max:15360',
+                function ($attribute, $value, $fail) {
+                    if ($value && !in_array(strtolower($value->getClientOriginalExtension()), ['txt', 'md', 'markdown', 'pdf', 'doc', 'docx'], true)) {
+                        $fail('Berkas PRD harus berformat .txt, .md, .markdown, .pdf, .doc, atau .docx.');
+                    }
+                },
+            ],
             'custom_design_screenshot' => 'nullable|image|max:5120',
         ]);
 
@@ -120,40 +138,30 @@ class ProjectController extends Controller
         $storagePath = config('ai_agent.workspaces_root') . '/' . $subdomain;
 
         // Inisialisasi requirements secara aman (mencegah galat undefined array key)
-        $requirements = $validated['requirements'] ?? '';
+        $requirements = trim((string) ($validated['requirements'] ?? ''));
 
-        // Penanganan unggahan berkas PRD
+        // Penanganan unggahan berkas PRD (txt, md, markdown, docx, pdf) secara penuh
         $prdFilePath = null;
         if ($request->hasFile('prd_file')) {
             $file = $request->file('prd_file');
-            $fileName = 'prd_' . time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
+            $ext = strtolower($file->getClientOriginalExtension() ?: 'txt');
+            $fileName = 'prd_' . time() . '_' . uniqid() . '.' . $ext;
             $dest = storage_path('app/prds');
             File::ensureDirectoryExists($dest);
-            $file->move($dest, $fileName);
+            try {
+                $file->move($dest, $fileName);
+            } catch (\Throwable $moveEx) {
+                File::put("{$dest}/{$fileName}", (string) File::get($file->getRealPath()));
+            }
             $prdFilePath = 'prds/' . $fileName;
 
-            // Baca isi file PRD (txt, md, maupun docx) untuk memperkaya konteks generator AI
-            $ext = strtolower($file->getClientOriginalExtension());
-            $fullPrdPath = storage_path('app/' . $prdFilePath);
-            $extractedPrdText = '';
-
-            if (in_array($ext, ['txt', 'md']) && File::exists($fullPrdPath)) {
-                $extractedPrdText = File::get($fullPrdPath);
-            } elseif ($ext === 'docx' && File::exists($fullPrdPath) && class_exists(\ZipArchive::class)) {
-                $zip = new \ZipArchive();
-                if ($zip->open($fullPrdPath) === true) {
-                    $xmlContent = $zip->getFromName('word/document.xml');
-                    $zip->close();
-                    if ($xmlContent !== false) {
-                        $xmlContent = str_replace(['</w:p>', '</w:tr>', '<w:br/>', '<w:tab/>'], ["\n", "\n", "\n", "\t"], $xmlContent);
-                        $extractedPrdText = trim(html_entity_decode(strip_tags($xmlContent), ENT_QUOTES | ENT_XML1, 'UTF-8'));
-                    }
-                }
-            }
+            $fullPrdPath = "{$dest}/{$fileName}";
+            $extractedPrdText = app(\App\Services\Ai\DocumentTextExtractor::class)
+                ->extract($fullPrdPath, $ext, 80000);
 
             if ($extractedPrdText !== '') {
                 $requirements = ($requirements !== '' ? $requirements . "\n\n" : '') .
-                                "--- ISI DOKUMEN PRD ---\n" . mb_substr($extractedPrdText, 0, 40000);
+                                "--- ISI DOKUMEN PRD ({$file->getClientOriginalName()}) ---\n" . $extractedPrdText;
             }
         }
 

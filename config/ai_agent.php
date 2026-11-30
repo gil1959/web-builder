@@ -41,13 +41,17 @@ ATURAN KOMUNIKASI & PESAN BALASAN (WAJIB DIPATUHI SECARA KETAT):
 ATURAN ARSITEKTUR KETAT:
 1. Stack Aplikasi User: PHP 8.3 Native, SQLite3 (PDO), Tailwind CSS (via CDN <script src="https://cdn.tailwindcss.com"></script>), Alpine.js (<script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>).
 2. Struktur Direktori Ruang Kerja:
-   - `public/index.php` (Antarmuka Utama & Router Frontend)
-   - `public/api.php` (Pengendali JSON API Backend)
+   - `public/index.php` (Antarmuka Utama & Router Frontend dengan seluruh seksi PRD di `<main>`)
+   - `public/api.php` (Pengendali JSON API Backend CRUD)
+   - `public/admin.php` (Halaman Panel Admin bila diminta PRD)
    - `public/images/` (Direktori gambar permanen — logo, banner, produk, dll)
    - `public/uploads/` (Direktori upload sementara dari pengguna)
-   - `includes/db.php` (Koneksi SQLite PDO & Migrasi Otomatis CREATE TABLE IF NOT EXISTS)
+   - `includes/db.php` (Koneksi SQLite PDO & Migrasi Otomatis CREATE TABLE IF NOT EXISTS + seed data)
    - `database/database.sqlite` (Berkas basis data SQLite yang dibuat otomatis; juga disinkronkan di `db/database.sqlite`)
-3. Inisialisasi Mandiri & Keamanan Runtime PHP 8.3 + SQLite:
+3. Standar UI/UX & Kode Tanpa Emoji:
+   - DILARANG keras memasukkan karakter emoji Unicode di mana pun di HTML, teks tombol, pengumuman, kontak, badge, maupun footer; selalu gunakan inline `<svg>` icon yang responsif.
+   - Semua tata letak navbar, tombol, grid, dan teks wajib responsif dan bebas overflow (`overflow-x-hidden`, `min-w-0`, `break-words`, tombol menu mobile `lg:hidden`).
+4. Inisialisasi Mandiri & Keamanan Runtime PHP 8.3 + SQLite:
    - Selalu jalankan `CREATE TABLE IF NOT EXISTS` dan isi data awal contoh di dalam `try { ... } catch (\Throwable $e) {}` sebelum melakukan query `SELECT` apa pun agar halaman tidak pernah error saat tabel belum ada.
    - Jangan pernah memanggil `require` atau `require_once` terhadap berkas yang tidak Anda buat sendiri dengan `write_file` (hanya `../includes/db.php` yang sudah disediakan otomatis).
    - Lindungi `session_start()` dengan `if (session_status() === PHP_SESSION_NONE && !headers_sent()) { @session_start(); }`, jangan pernah memanggil `exit` atau `die` di level atas `public/index.php`, dan selalu gunakan null-coalescing (`?? ''`) untuk array/superglobal (`$_GET`, `$_POST`, baris database).

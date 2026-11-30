@@ -97,27 +97,36 @@ class WorkspaceChatController extends Controller
         }
         $storagePath = $project->absolute_storage_path;
 
-        // 1. Tangani Unggahan Berkas & Foto Multimodal
+        // 1. Tangani Unggahan Berkas & Foto Multimodal (termasuk .md, .txt, .docx, .pdf)
         $attachments = [];
+        $promptAttachments = [];
         $clientAttachments = [];
         $uploadsDir = "{$storagePath}/public/uploads";
 
         if ($request->hasFile('files')) {
             File::ensureDirectoryExists($uploadsDir);
+            $docExtractor = app(\App\Services\Ai\DocumentTextExtractor::class);
             foreach ($request->file('files') as $file) {
                 if ($file && $file->isValid()) {
                     $origName = $file->getClientOriginalName();
                     $ext = $file->getClientOriginalExtension() ?: 'bin';
                     $safeName = time() . '_' . preg_replace('/[^a-zA-Z0-9_\-\.]/', '', pathinfo($origName, PATHINFO_FILENAME)) . '.' . $ext;
-                    $file->move($uploadsDir, $safeName);
+                    try {
+                        $file->move($uploadsDir, $safeName);
+                    } catch (\Throwable $moveEx) {
+                        File::put("{$uploadsDir}/{$safeName}", (string) File::get($file->getRealPath()));
+                    }
                     $fullUploadedPath = "{$uploadsDir}/{$safeName}";
                     $mime = File::mimeType($fullUploadedPath) ?: 'application/octet-stream';
                     $size = File::size($fullUploadedPath);
                     $relativeUrl = "/workspaces/{$project->subdomain}/uploads/{$safeName}";
 
                     $base64 = null;
+                    $extractedText = '';
                     if (str_starts_with($mime, 'image/')) {
                         $base64 = base64_encode(File::get($fullUploadedPath));
+                    } else {
+                        $extractedText = $docExtractor->extract($fullUploadedPath, $ext, 40000);
                     }
 
                     $attData = [
@@ -131,7 +140,14 @@ class WorkspaceChatController extends Controller
                     ];
                     $attachments[] = $attData;
 
-                    // Versi yang disimpan di DB & dikirim ke client (tanpa base64 payload besar)
+                    $promptAtt = $attData;
+                    unset($promptAtt['base64']);
+                    if ($extractedText !== '') {
+                        $promptAtt['extracted_text'] = $extractedText;
+                    }
+                    $promptAttachments[] = $promptAtt;
+
+                    // Versi ringan yang disimpan di DB & dikirim ke client
                     $clientAtt = $attData;
                     unset($clientAtt['base64']);
                     $clientAttachments[] = $clientAtt;
@@ -140,7 +156,7 @@ class WorkspaceChatController extends Controller
         }
 
         // 2. Simpan arahan pengguna dan lampiran ke memori konteks proyek yang persisten
-        $contextService->recordUserDirective($project, $validated['prompt'], $clientAttachments);
+        $contextService->recordUserDirective($project, $validated['prompt'], $promptAttachments);
 
         // 3. Simpan pesan user ke database
         $userMessage = ProjectMessage::create([
@@ -170,7 +186,7 @@ class WorkspaceChatController extends Controller
         $systemPrompt = $contextService->buildFullSystemPrompt(
             $project,
             $primaryFile,
-            $clientAttachments
+            $promptAttachments
         );
         $tools = config('ai_agent.tools_schema');
 
@@ -205,7 +221,36 @@ class WorkspaceChatController extends Controller
         $finalAiText = $aiResponse['message']['content'] ?? '';
         $continuationError = null;
 
-        $maxRounds = 4; // Maksimal 4 putaran agentic (hindari infinite loop)
+        // Jika model pertama merespons kosong tanpa tool call maupun teks, otomatis coba model cadangan
+        if (empty($toolCalls) && trim((string) $finalAiText) === '') {
+            $retryExcluded = [];
+            if (!empty($aiResponse['provider_id']) && !empty($aiResponse['model_used'])) {
+                $retryExcluded[] = "{$aiResponse['provider_id']}:{$aiResponse['model_used']}";
+            } elseif (!empty($aiResponse['model_used'])) {
+                $retryExcluded[] = (string) $aiResponse['model_used'];
+            }
+
+            try {
+                $nudgeHistory = array_merge($history, [
+                    ['role' => 'user', 'content' => 'Respon sebelumnya kosong. Baca PRD.md serta PROJECT_CONTEXT.md lalu langsung panggil tool `write_file` atau `patch_file` untuk menerapkan perubahan lengkap ke workspace (tanpa emoji Unicode, wajib ikon SVG responsif), atau jawab pertanyaan pengguna secara jelas.'],
+                ]);
+                $retryResponse = empty($retryExcluded)
+                    ? $aiRouter->chatWithFailover($nudgeHistory, $tools, $systemPrompt, $attachments)
+                    : $aiRouter->chatWithFailover($nudgeHistory, $tools, $systemPrompt, $attachments, $retryExcluded);
+
+                $aiResponse = $retryResponse;
+                $tokensUsed += (int) ($retryResponse['usage']['total_tokens'] ?? 0);
+                $toolCalls = $retryResponse['message']['tool_calls'] ?? null;
+                $finalAiText = $retryResponse['message']['content'] ?? '';
+            } catch (\Throwable $retryEx) {
+                \Illuminate\Support\Facades\Log::warning('Workspace chat empty-response failover failed', [
+                    'project_id' => $project->id,
+                    'error' => $retryEx->getMessage(),
+                ]);
+            }
+        }
+
+        $maxRounds = 8; // Maksimal 8 putaran agentic untuk perubahan multi-berkas PRD
         $round = 0;
 
         while (!empty($toolCalls) && is_array($toolCalls) && $round < $maxRounds) {
@@ -226,9 +271,26 @@ class WorkspaceChatController extends Controller
 
                 if (in_array($funcName, ['write_file', 'patch_file'], true) && ($execResult['status'] ?? '') === 'success') {
                     $writtenFile = $execResult['file'] ?? ($args['relative_path'] ?? '');
-                    if ($writtenFile !== '' && str_ends_with(strtolower($writtenFile), '.php')) {
-                        $phpValidation = app(\App\Services\Hosting\WorkspacePhpRunner::class)
-                            ->validatePhpFile($project, $writtenFile);
+                    $normWritten = ltrim(str_replace('\\', '/', $writtenFile), '/');
+                    $runner = app(\App\Services\Hosting\WorkspacePhpRunner::class);
+
+                    if (in_array($normWritten, ['public/index.php', 'public/index.html'], true)) {
+                        $inspection = $runner->inspectGeneratedPage($project, $normWritten);
+                        $chatIssues = [];
+                        if (!($inspection['ok'] ?? true)) {
+                            $chatIssues[] = $inspection['error'];
+                        } elseif ($inspection['main_content_chars'] < 45 && $inspection['section_count'] < 1) {
+                            $chatIssues[] = "Halaman {$normWritten} hanya memiliki navbar/footer tanpa isi konten <main>. WAJIB tulis seluruh seksi PRD ke dalam <main>.";
+                        }
+                        if ($inspection['has_emojis'] ?? false) {
+                            $chatIssues[] = "Ditemukan emoji Unicode di {$normWritten}. WAJIB ganti semua emoji dengan inline `<svg>` icon responsif.";
+                        }
+                        if (!empty($chatIssues)) {
+                            $execResult['php_validation_error'] = $chatIssues[0];
+                            $execResult['action_required'] = implode(' ', $chatIssues) . ' WAJIB segera perbaiki dengan write_file atau patch_file sebelum menjawab pengguna.';
+                        }
+                    } elseif ($normWritten !== '' && str_ends_with(strtolower($normWritten), '.php')) {
+                        $phpValidation = $runner->validatePhpFile($project, $normWritten);
                         if (!($phpValidation['ok'] ?? true)) {
                             $execResult['php_validation_error'] = $phpValidation['error'];
                             $execResult['action_required'] = 'Berkas PHP gagal dijalankan. WAJIB segera perbaiki error ini dengan write_file atau patch_file sebelum menjawab pengguna.';
@@ -424,9 +486,7 @@ class WorkspaceChatController extends Controller
 
         // 5. Simpan respon asisten
         // Bersihkan emoji dari seluruh isi respon agar tampilan profesional, bersih, dan tanpa emoji
-        $rawText = trim($finalAiText);
-        $cleanAiText = preg_replace('/[\x{1F600}-\x{1F64F}\x{1F300}-\x{1F5FF}\x{1F680}-\x{1F6FF}\x{1F1E0}-\x{1F1FF}\x{2600}-\x{26FF}\x{2700}-\x{27BF}\x{FE00}-\x{FE0F}\x{1F900}-\x{1F9FF}\x{1FA00}-\x{1FA6F}\x{1FA70}-\x{1FAFF}]/u', '', $rawText);
-        $replyContent = trim($cleanAiText);
+        $replyContent = \App\Services\Ai\AiSkillsPrompt::stripRawEmojis((string) $finalAiText);
 
         $isGeneric = empty($replyContent) || in_array($replyContent, [
             'Kode aplikasi telah berhasil diperbarui.',
@@ -456,7 +516,7 @@ class WorkspaceChatController extends Controller
                 $tokensUsed += $explainResponse['usage']['total_tokens'] ?? 0;
                 $generatedExplanation = trim($explainResponse['message']['content'] ?? '');
                 if (!empty($generatedExplanation)) {
-                    $replyContent = trim(preg_replace('/[\x{1F600}-\x{1F64F}\x{1F300}-\x{1F5FF}\x{1F680}-\x{1F6FF}\x{1F1E0}-\x{1F1FF}\x{2600}-\x{26FF}\x{2700}-\x{27BF}\x{FE00}-\x{FE0F}\x{1F900}-\x{1F9FF}\x{1FA00}-\x{1FA6F}\x{1FA70}-\x{1FAFF}]/u', '', $generatedExplanation));
+                    $replyContent = \App\Services\Ai\AiSkillsPrompt::stripRawEmojis($generatedExplanation);
                     $isGeneric = false;
                 }
             } catch (\Throwable $e) {

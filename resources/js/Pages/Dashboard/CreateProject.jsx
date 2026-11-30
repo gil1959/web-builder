@@ -216,12 +216,12 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
 
         const timer2 = setTimeout(() => {
             setGenerationProgress(65);
-            setCurrentTaskLabel('AI sedang menyusun struktur halaman lengkap, logika backend, dan aset web...');
+            setCurrentTaskLabel('AI sedang menyusun struktur halaman lengkap, backend API, basis data SQLite, dan aset web...');
         }, 4000);
 
         const timer3 = setTimeout(() => {
             setGenerationProgress(85);
-            setCurrentTaskLabel('Menyimpan berkas ruang kerja & memverifikasi hasil generasi AI (mohon tunggu)...');
+            setCurrentTaskLabel('Memverifikasi sintaks PHP, kesesuaian PRD, dan responsivitas halaman (mohon tunggu)...');
         }, 10000);
 
         try {
@@ -494,14 +494,14 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
                                         <span>Unggah Dokumen PRD</span>
                                         <input
                                             type="file"
-                                            accept=".txt,.md,.pdf,.doc,.docx"
+                                            accept=".txt,.md,.markdown,.pdf,.doc,.docx"
                                             onChange={handlePrdFileChange}
                                             className="hidden"
                                         />
                                     </label>
                                     {prdFileName && (
                                         <span className="text-xs font-mono font-bold text-honk-blue bg-blue-50 px-3 py-1.5 rounded border border-blue-200 truncate max-w-xs">
-                                            {prdFileName}
+                                            {prdFileName}{prdFile?.size ? ` (${Math.max(1, Math.round(prdFile.size / 1024))} KB)` : ''}
                                         </span>
                                     )}
                                 </div>

@@ -29,9 +29,17 @@ class ProjectGeneratorService
         $designSpec = $this->resolveDesignSpec($project);
         $stack = $project->tech_stack ?: 'laravel';
 
-        // Tulis spesifikasi DESIGN.md langsung ke akar ruang kerja proyek agar menjadi acuan permanen
+        // Tulis spesifikasi DESIGN.md & PRD.md langsung ke akar ruang kerja proyek
         File::put("{$storageDir}/DESIGN.md", $designSpec);
-        $generatedFiles = ['DESIGN.md', 'includes/db.php'];
+        $fullDescription = trim((string) ($project->description ?: 'Aplikasi web interaktif modern.'));
+        $fullRequirements = trim((string) ($project->requirements ?: ''));
+        $prdMarkdown = "# DOKUMEN KEBUTUHAN PRODUK (PRD) — {$project->name}\n\n"
+            . "## Deskripsi Aplikasi\n{$fullDescription}\n\n"
+            . "## Spesifikasi Fitur, Halaman, dan Alur PRD Lengkap\n"
+            . ($fullRequirements !== '' ? $fullRequirements : $fullDescription) . "\n";
+        File::put("{$storageDir}/PRD.md", $prdMarkdown);
+
+        $generatedFiles = ['DESIGN.md', 'PRD.md', 'includes/db.php'];
 
         // Inisialisasi memori konteks permanen proyek (PROJECT_CONTEXT.md)
         app(ProjectContextService::class)->getOrInitializeContext($project);
@@ -69,7 +77,8 @@ class ProjectGeneratorService
             return false;
         };
 
-        $validatePrimaryFrontend = function () use ($project, $storageDir, $stack): array {
+        $evaluateWorkspaceQuality = function () use ($project, $storageDir, $stack): array {
+            $runner = app(\App\Services\Hosting\WorkspacePhpRunner::class);
             $isPhpStack = in_array($stack, ['laravel', 'php'], true);
             $hasPhp = File::exists("{$storageDir}/public/index.php");
             $hasHtml = File::exists("{$storageDir}/public/index.html");
@@ -78,11 +87,88 @@ class ProjectGeneratorService
                 ? ($hasPhp ? 'public/index.php' : 'public/index.html')
                 : ($hasHtml ? 'public/index.html' : ($hasPhp ? 'public/index.php' : 'public/index.html'));
 
-            if (str_ends_with($activeRel, '.php') && File::exists("{$storageDir}/{$activeRel}")) {
-                return app(\App\Services\Hosting\WorkspacePhpRunner::class)->validatePhpFile($project, $activeRel);
+            $fullFrontend = "{$storageDir}/{$activeRel}";
+            if (!File::exists($fullFrontend)) {
+                return [
+                    'ok' => false,
+                    'frontend_usable' => false,
+                    'php_validation_error' => "Berkas antarmuka utama {$activeRel} belum dibuat.",
+                    'issues' => ["Berkas antarmuka utama {$activeRel} belum dibuat."],
+                ];
             }
 
-            return ['ok' => true, 'error' => null];
+            $body = (string) File::get($fullFrontend);
+            if (strlen($body) < 300 || !preg_match('/<(?:!doctype|html|body|section|header|nav|main|div)\b/i', $body)) {
+                return [
+                    'ok' => false,
+                    'frontend_usable' => false,
+                    'php_validation_error' => "Berkas {$activeRel} masih kosong atau belum berupa halaman HTML lengkap.",
+                    'issues' => ["Berkas {$activeRel} masih kosong atau belum berupa halaman HTML lengkap."],
+                ];
+            }
+
+            $inspection = $runner->inspectGeneratedPage($project, $activeRel);
+            if (!($inspection['ok'] ?? false)) {
+                return [
+                    'ok' => false,
+                    'frontend_usable' => false,
+                    'php_validation_error' => $inspection['error'],
+                    'issues' => [$inspection['error'] ?? 'Berkas PHP gagal dijalankan.'],
+                ];
+            }
+
+            $issues = [];
+            $frontendHasEnoughBody = ($inspection['main_content_chars'] >= 45 || $inspection['section_count'] >= 1);
+            if (!$frontendHasEnoughBody) {
+                $issues[] = "Halaman {$activeRel} hanya berisi header/navbar dan footer dengan isi konten <main> yang kosong/kurang. WAJIB render SELURUH seksi konten utama (Hero, katalog/fitur sesuai PRD, formulir/aksi, testimoni/FAQ) di dalam <main>!";
+            }
+
+            if ($inspection['has_emojis']) {
+                $issues[] = "Ditemukan karakter emoji Unicode di dalam {$activeRel}. WAJIB hapus seluruh emoji Unicode (pada announcement bar, teks, badge, tombol, ikon kontak, maupun footer) dan ganti semuanya dengan ikon <svg> inline yang rapi!";
+            }
+
+            if (!empty($inspection['missing_linked_pages'])) {
+                $missingList = implode(', ', $inspection['missing_linked_pages']);
+                $issues[] = "Navbar atau halaman menautkan berkas lokal yang belum dibuat: {$missingList}. WAJIB buat berkas-berkas tersebut menggunakan `write_file` agar seluruh link menu berjalan tanpa 404!";
+            }
+
+            if ($isPhpStack) {
+                $incDbPath = "{$storageDir}/includes/db.php";
+                $incDbCode = File::exists($incDbPath) ? (string) File::get($incDbPath) : '';
+                if (!preg_match('/CREATE\s+TABLE/i', $incDbCode)) {
+                    $issues[] = "Lapisan Database `includes/db.php` belum ditulis dengan skema `CREATE TABLE IF NOT EXISTS` dan data awal realistis sesuai PRD. Panggil `write_file` untuk `includes/db.php` sekarang.";
+                } else {
+                    $dbCheck = $runner->validatePhpFile($project, 'includes/db.php');
+                    if (!($dbCheck['ok'] ?? false)) {
+                        $issues[] = $dbCheck['error'];
+                    }
+                }
+
+                $apiPath = "{$storageDir}/public/api.php";
+                if (!File::exists($apiPath) || strlen((string) File::get($apiPath)) < 80) {
+                    $issues[] = "Lapisan Backend API `public/api.php` belum dibuat. Panggil `write_file` untuk `public/api.php` guna menyediakan endpoint JSON CRUD/pemesanan/kontak terhubung SQLite sesuai PRD.";
+                } else {
+                    $apiCheck = $runner->validatePhpFile($project, 'public/api.php');
+                    if (!($apiCheck['ok'] ?? false)) {
+                        $issues[] = $apiCheck['error'];
+                    }
+                }
+            } else {
+                $hasStackSource = ($stack === 'nextjs' && (File::exists("{$storageDir}/app/page.tsx") || File::exists("{$storageDir}/src/app/page.tsx")))
+                    || ($stack === 'vitejs' && (File::exists("{$storageDir}/src/App.jsx") || File::exists("{$storageDir}/src/App.tsx")));
+                $hasBackendApi = File::exists("{$storageDir}/public/api.php") && strlen((string) File::get("{$storageDir}/public/api.php")) >= 80;
+                if (!$hasStackSource && !$hasBackendApi) {
+                    $stackTarget = $stack === 'nextjs' ? 'app/page.tsx' : 'src/App.jsx';
+                    $issues[] = "Berkas sumber stack `{$stackTarget}` atau backend `public/api.php` belum ditulis. Buat berkas tersebut dengan `write_file` sekarang.";
+                }
+            }
+
+            return [
+                'ok' => empty($issues),
+                'frontend_usable' => $frontendHasEnoughBody,
+                'php_validation_error' => $issues[0] ?? null,
+                'issues' => $issues,
+            ];
         };
 
         $excludedModels = [];
@@ -100,7 +186,7 @@ class ProjectGeneratorService
             $lastProviderUsed = $providerUsed;
             $tokensDeducted += (int) ($aiResponse['usage']['total_tokens'] ?? 1500);
 
-            $maxRounds = 6;
+            $maxRounds = 10;
             $round = 0;
             $currentResponse = $aiResponse;
             $convHistory = $messages;
@@ -185,25 +271,27 @@ class ProjectGeneratorService
                     }
 
                     if ($hasUsableFrontend()) {
-                        $phpValidation = $validatePrimaryFrontend();
-                        if ($phpValidation['ok'] ?? false) {
+                        $quality = $evaluateWorkspaceQuality();
+                        if ($quality['ok'] ?? false) {
                             $aiSuccess = true;
                             break 2;
                         }
 
-                        \Illuminate\Support\Facades\Log::warning('ProjectGeneratorService mendeteksi error PHP pada hasil generate, meminta AI memperbaiki.', [
+                        $issuesText = implode(' | ', $quality['issues'] ?? ['Kode belum lengkap.']);
+                        \Illuminate\Support\Facades\Log::warning('ProjectGeneratorService mendeteksi kekurangan kualitas/full-stack, meminta AI melengkapi.', [
                             'project_id' => $project->id,
                             'round' => $round,
-                            'error' => $phpValidation['error'] ?? 'Unknown PHP error',
+                            'issues' => $quality['issues'] ?? [],
                         ]);
 
                         if ($round < $maxRounds) {
-                            $repairInstruction = "PERINGATAN VERIFIKASI OTOMATIS: Berkas public/index.php gagal dijalankan dengan error berikut: {$phpValidation['error']}. WAJIB segera perbaiki public/index.php (dan buat berkas pendukung seperti includes/db.php dengan CREATE TABLE IF NOT EXISTS jika error database) menggunakan write_file SEKARANG agar halaman berjalan 200 OK tanpa error!";
+                            $repairInstruction = "PERINGATAN VERIFIKASI FULL-STACK & KUALITAS OTOMATIS: Kekurangan berikut WAJIB diselesaikan sebelum selesai: {$issuesText}. Segera panggil `write_file` untuk memperbaiki dan melengkapi seluruh berkas yang kurang SEKARANG juga.";
 
                             if (!empty($toolCalls) && !empty($toolResultsThisRound)) {
                                 $lastIdx = count($toolResultsThisRound) - 1;
                                 if ($lastIdx >= 0 && is_array($toolResultsThisRound[$lastIdx]['result'])) {
-                                    $toolResultsThisRound[$lastIdx]['result']['php_validation_error'] = $phpValidation['error'];
+                                    $toolResultsThisRound[$lastIdx]['result']['php_validation_error'] = $quality['php_validation_error'] ?? $issuesText;
+                                    $toolResultsThisRound[$lastIdx]['result']['missing_requirements'] = $quality['issues'] ?? [];
                                     $toolResultsThisRound[$lastIdx]['result']['next_required_step'] = $repairInstruction;
                                 }
 
@@ -291,7 +379,7 @@ class ProjectGeneratorService
         }
 
         // Simpan pesan awal asisten AI di riwayat proyek (bebas emoji)
-        $cleanSummary = trim((string) preg_replace('/[\x{1F600}-\x{1F64F}\x{1F300}-\x{1F5FF}\x{1F680}-\x{1F6FF}\x{1F1E0}-\x{1F1FF}\x{2600}-\x{26FF}\x{2700}-\x{27BF}\x{FE00}-\x{FE0F}\x{1F900}-\x{1F9FF}\x{1FA00}-\x{1FA6F}\x{1FA70}-\x{1FAFF}]/u', '', $summaryReply));
+        $cleanSummary = AiSkillsPrompt::stripRawEmojis($summaryReply);
         ProjectMessage::create([
             'project_id' => $project->id,
             'role' => 'assistant',
@@ -314,8 +402,12 @@ class ProjectGeneratorService
 
     public function resolveDesignSpec(Project $project): string
     {
+        $skills = AiSkillsPrompt::universalUiAndEngineeringSkills();
+
         if ($project->custom_design_md && trim($project->custom_design_md) !== '') {
-            return "# SPESIFIKASI DESAIN KUSTOM PENGGUNA (DESIGN.MD)\n\n" . trim($project->custom_design_md);
+            return "# SPESIFIKASI DESAIN KUSTOM PENGGUNA (DESIGN.MD)\n\n"
+                . trim($project->custom_design_md)
+                . "\n\n" . $skills;
         }
 
         if ($project->design_template_id && $project->designTemplate) {
@@ -335,10 +427,10 @@ class ProjectGeneratorService
                 $spec .= "\n\n# DESIGN TOKENS:\n" . $template->design_tokens;
             }
 
-            return $spec;
+            return $spec . "\n\n" . $skills;
         }
 
-        return "# Panduan Desain: Clean Modern Aesthetic\n- Palet Warna: Honk Blue (#008fff), Slate, Putih Bersih\n- Tipografi: Plus Jakarta Sans, sudut membulat 16px, drop shadow halus.";
+        return "# Panduan Desain: Clean Modern Aesthetic\n- Palet Warna: Honk Blue (#008fff), Slate, Putih Bersih\n- Tipografi: Plus Jakarta Sans, sudut membulat 16px, drop shadow halus.\n\n" . $skills;
     }
 
     /**
@@ -683,53 +775,80 @@ class ProjectGeneratorService
 
     protected function buildSystemPrompt(Project $project, string $stack, string $designSpec): string
     {
+        $universalSkills = AiSkillsPrompt::universalUiAndEngineeringSkills();
+
         return <<<PROMPT
-Anda adalah Principal Software Engineer & UI/UX Architect AI di platform VibeCoder. Tugas utama Anda adalah merekayasa SELURUH aplikasi web yang LENGKAP, KAYA FITUR, BERESTETIKA TINGGI, DAN BERFUNGSI SEPENUHNYA menggunakan pemanggilan tool `write_file`.
+Anda adalah Principal Full-Stack Software Engineer & UI/UX Architect AI di platform VibeCoder. Tugas utama Anda adalah merekayasa SELURUH lapisan aplikasi web (Frontend + Backend API + Basis Data SQLite + Halaman Pendukung PRD) secara LENGKAP, RESPONSIF, dan BERFUNGSI SEPENUHNYA menggunakan pemanggilan tool `write_file`.
 
 STACK PILIHAN PENGGUNA: {$stack} (Pilihan: laravel, nextjs, vitejs)
 
-ATURAN STRUKTUR DAN ARSITEKTUR WAJIB:
-1. DILARANG KERAS hanya menulis berkas backend/database tanpa menulis berkas antarmuka utama (`public/index.php` atau `public/index.html`)! Tulis `public/index.php` (atau `public/index.html`) TERLEBIH DAHULU agar halaman penuh terjamin dibuat, baru kemudian berkas pendukung (`includes/db.php`, `public/api.php`, dll).
-2. WALAUPUN deskripsi pengguna singkat atau sederhana, Anda WAJIB menghasilkan struktur website penuh berkualitas produksi di `public/index.php` / `public/index.html`, mencakup SEMUA seksi berikut:
-   - Header / Sticky Navbar (Logo SVG kustom relevan + Nama Brand + Menu Navigasi anchor + Tombol CTA)
-   - Hero Section berkarakter (Badge kategori, Headline kuat, Subheadline persuasif, 2 Tombol CTA, serta 4 kartu keunggulan/statistik)
-   - Seksi Fitur & Layanan / Katalog Produk Utama (data nyata dan realistis sesuai topik aplikasi, lengkap dengan pencarian/filter/form interaktif Alpine.js + Tailwind CSS)
-   - Seksi Paket Harga / Portofolio / Sorotan Unggulan
-   - Seksi Alur Kerja / Keunggulan Layanan (3-4 langkah)
-   - Seksi Testimoni & FAQ Accordion interaktif (Alpine.js `x-data`)
-   - Seksi CTA Penutup & Footer multi-kolom lengkap dengan informasi kontak & copyright.
-3. Setiap berkas harus memakai parameter `relative_path` dan `content` pada `write_file`, dengan kode utuh dan TIDAK BOLEH memakai placeholder kosong atau data toko sembako generik.
-4. KEPATUHAN PRD & DESAIN KETAT: Adopsi 100% fitur pada PRD pengguna serta aturan visual pada Design.md (warna, tipografi, dark/light mode, border, dan gaya tombol).
-5. KEAMANAN RUNTIME PHP 8.3 & SQLITE WAJIB:
-   - Pastikan `public/index.php` langsung bisa dijalankan mandiri (200 OK) tanpa error.
-   - DILARANG melakukan `require`/`require_once` ke berkas lokal yang belum Anda tulis dengan `write_file` (hanya `../includes/db.php` yang sudah disediakan otomatis).
+ATURAN ARSITEKTUR & IMPLEMENTASI WAJIB:
+1. WAJIB FULL-STACK LENGKAP: Jangan berhenti hanya dengan menulis 1 berkas! Pada generasi awal, Anda WAJIB menulis seluruh berkas inti:
+   - `includes/db.php` (Koneksi PDO SQLite ke `__DIR__ . '/../database/database.sqlite'` + skema lengkap `CREATE TABLE IF NOT EXISTS` dan seeder data awal realistis sesuai topik PRD)
+   - `public/api.php` (Backend JSON REST API untuk CRUD, pencarian/filter, pemesanan, kontak, atau autentikasi sesuai PRD menggunakan PDO prepared statements)
+   - `public/index.php` atau `public/index.html` (Frontend penuh yang menampilkan SELURUH seksi PRD di dalam `<main>`)
+   - Halaman tambahan jika disebut di PRD/navbar (misal `public/admin.php` bila PRD menyebut Panel Admin / Login Admin / Kelola Data)
+   - Untuk `nextjs` / `vitejs`, sertakan juga `app/page.tsx` atau `src/App.jsx` dan `package.json`.
+2. IMPLEMENTASI 100% DESKRIPSI & PRD: Baca setiap poin, seksi, halaman, dan fitur di Deskripsi maupun Dokumen PRD pengguna lalu wujudkan semuanya secara nyata di dalam `<main>` (dilarang keras hanya menulis navbar dan footer!).
+3. KEPATUHAN DESIGN.MD KETAT: Ikuti palet warna, tipografi, border, radius, tombol, serta mode terang/gelap pada Design.md tanpa mengorbankan keterbacaan atau responsivitas.
+4. KEAMANAN RUNTIME PHP 8.3 & SQLITE WAJIB:
+   - DILARANG melakukan `require`/`require_once` ke berkas lokal yang belum Anda tulis dengan `write_file` (hanya `../includes/db.php` yang selalu tersedia).
    - Semua query SQLite wajib diawali `CREATE TABLE IF NOT EXISTS` dan dibungkus blok `try { ... } catch (\Throwable \$e) {}` agar tidak pernah memicu PDOException saat pertama kali dibuka.
    - Gunakan `if (session_status() === PHP_SESSION_NONE && !headers_sent()) { @session_start(); }`, jangan pernah memanggil `exit`/`die` di level atas `public/index.php`, dan selalu pakai null-coalescing (`?? ''`) untuk array/superglobal.
-6. Gunakan Bahasa Indonesia yang bersih, profesional, dan DILARANG menggunakan emoji apa pun dalam balasan Anda.
+5. Gunakan Bahasa Indonesia yang bersih, profesional, dan DILARANG keras menggunakan emoji Unicode apa pun (gunakan inline SVG icon di semua tempat).
+
+{$universalSkills}
 PROMPT;
     }
 
     protected function buildUserPrompt(Project $project, string $stack, string $designSpec): string
     {
-        $desc = $project->description ?: 'Aplikasi web interaktif modern.';
-        $reqs = $project->requirements ?: 'Bangun website lengkap dengan navigasi, hero, katalog/layanan, fitur interaktif, testimoni, FAQ, formulir pemesanan/kontak, dan footer.';
+        $desc = trim((string) ($project->description ?: 'Aplikasi web interaktif modern.'));
+        $reqs = trim((string) ($project->requirements ?: ''));
+        $effectivePrd = $reqs !== '' ? mb_substr($reqs, 0, 65000, 'UTF-8') : 'Gunakan deskripsi utama untuk merancang seluruh seksi, fitur CRUD/interaktif, dan basis data aplikasi.';
         $primaryUiFile = in_array($stack, ['laravel', 'php'], true) ? 'public/index.php' : 'public/index.html';
 
+        $analysis = app(DocumentTextExtractor::class)->analyzePrdRequirements($desc, $reqs);
+        $checklistText = '';
+        if (!empty($analysis['sections'])) {
+            $checklistLines = array_map(
+                fn ($idx, $item) => ($idx + 1) . ". {$item}",
+                array_keys($analysis['sections']),
+                $analysis['sections']
+            );
+            $checklistText = "\nDAFTAR POIN/SEKSI PRD YANG WAJIB TERWUJUD UTUH DI DALAM <main>:\n" . implode("\n", $checklistLines) . "\n";
+        }
+
+        $adminInstruction = $analysis['needs_admin']
+            ? "   - WAJIB buat halaman `public/admin.php` lengkap (login admin/pengelola + dashboard CRUD terhubung SQLite) karena PRD menyebut fitur Admin/Pengelola, dan pastikan tautan ke `admin.php` berfungsi.\n"
+            : '';
+
+        $stackExtraInstruction = match ($stack) {
+            'nextjs' => "   - Sertakan juga `app/page.tsx` dan `package.json` untuk stack Next.js selain `public/index.html`, `includes/db.php`, dan `public/api.php`.\n",
+            'vitejs' => "   - Sertakan juga `src/App.jsx` dan `package.json` untuk stack Vite.js selain `public/index.html`, `includes/db.php`, dan `public/api.php`.\n",
+            default => '',
+        };
+
         return <<<PROMPT
-Bangun aplikasi web lengkap profesional berikut ini:
+Bangun aplikasi web FULL-STACK lengkap berkualitas produksi berdasarkan seluruh deskripsi dan PRD pengguna di bawah ini:
 - Nama Aplikasi: {$project->name}
-- Deskripsi: {$desc}
-- Kebutuhan Fitur / PRD: {$reqs}
 - Pilihan Stack: {$stack}
 
-REFERENSI DESAIN (DESIGN.MD):
+DESKRIPSI LENGKAP PENGGUNA (WAJIB DIPATUHI):
+{$desc}
+
+DOKUMEN PRD & SPESIFIKASI LENGKAP PENGGUNA (WAJIB DIWUJUDKAN 100%, JANGAN DILEWATI):
+{$effectivePrd}
+{$checklistText}
+REFERENSI DESAIN (DESIGN.MD + UNIVERSAL AI SKILLS):
 {$designSpec}
 
-URUTAN EKSEKUSI TOOL WAJIB:
-1. Pertama, panggil `write_file` dengan `relative_path: "{$primaryUiFile}"` berisi halaman HTML/PHP Tailwind CSS + Alpine.js LENGKAP yang memiliki seluruh struktur seksi (Sticky Navbar dengan Logo SVG + Menu + CTA, Hero Section, Keunggulan, Katalog/Layanan interaktif, Paket/Harga, Cara Kerja, Testimoni, FAQ Accordion, Kontak/Booking, dan Footer multi-kolom). Pastikan seluruh kontennya spesifik membahas "{$project->name}".
-2. Kedua, tulis berkas pendukung sesuai stack (`includes/db.php` & `public/api.php` untuk PHP/Laravel, atau file komponen `app/page.tsx` / `src/App.jsx` untuk Next.js/Vite).
-
-Panggil tool `write_file` sekarang juga mulai dari `{$primaryUiFile}`!
+URUTAN EKSEKUSI TOOL WAJIB (PANGGIL `write_file` UNTUK SEMUA LAPISAN):
+1. `includes/db.php` — Inisialisasi koneksi SQLite PDO + skema lengkap `CREATE TABLE IF NOT EXISTS` dan seeder data awal realistis sesuai {$project->name} & PRD.
+2. `public/api.php` — Backend JSON API lengkap (GET list/detail, POST tambah/booking/order/kontak/auth, PUT/DELETE bila perlu) memakai PDO prepared statements.
+3. `{$primaryUiFile}` — Halaman antarmuka lengkap responsif (Navbar responsif + drawer mobile, Hero penuh, seluruh seksi & fitur interaktif dari PRD di dalam `<main>`, formulir/filter terhubung ke backend/SQLite, testimoni/FAQ, CTA & Footer dengan `pb-24` jika ada tombol melayang). WAJIB pakai inline `<svg>` icon dan ZERO emoji Unicode!
+{$adminInstruction}{$stackExtraInstruction}
+Panggil tool `write_file` sekarang juga untuk membangun seluruh berkas di atas!
 PROMPT;
     }
 

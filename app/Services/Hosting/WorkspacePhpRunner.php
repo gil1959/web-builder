@@ -3,6 +3,7 @@
 namespace App\Services\Hosting;
 
 use App\Models\Project;
+use App\Services\Ai\AiSkillsPrompt;
 use Illuminate\Http\Response;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Log;
@@ -237,16 +238,106 @@ PHP;
 
         // 4. Jalankan smoke-test eksekusi jika tidak berisiko bentrok deklarasi ulang fungsi/kelas
         if ($this->hasSymbolCollision($inspection['functions'], $inspection['classes'])) {
-            return ['ok' => true, 'error' => null];
+            return ['ok' => true, 'error' => null, 'output' => $code];
         }
 
         return $this->runRuntimeSmokeTest($project, $fullPath, $normalizedRel);
     }
 
     /**
+     * Menginspeksi kualitas halaman frontend yang dihasilkan (error PHP, isi <main>, emoji, tautan lokal).
+     *
+     * @return array{
+     *     ok: bool,
+     *     error: ?string,
+     *     rendered_html: string,
+     *     main_content_chars: int,
+     *     section_count: int,
+     *     has_emojis: bool,
+     *     missing_linked_pages: array<int, string>
+     * }
+     */
+    public function inspectGeneratedPage(Project $project, string $relativePath): array
+    {
+        $this->ensureWorkspaceEnvironment($project);
+
+        $normalizedRel = ltrim(str_replace('\\', '/', $relativePath), '/');
+        $fullPath = $project->absolute_storage_path . '/' . $normalizedRel;
+
+        $emptyResult = [
+            'ok' => false,
+            'error' => "Berkas {$normalizedRel} tidak ditemukan di workspace.",
+            'rendered_html' => '',
+            'main_content_chars' => 0,
+            'section_count' => 0,
+            'has_emojis' => false,
+            'missing_linked_pages' => [],
+        ];
+
+        if (!File::exists($fullPath) || is_dir($fullPath)) {
+            return $emptyResult;
+        }
+
+        $renderedHtml = '';
+        if (str_ends_with(strtolower($normalizedRel), '.php')) {
+            $validation = $this->validatePhpFile($project, $normalizedRel);
+            if (!($validation['ok'] ?? false)) {
+                $emptyResult['error'] = $validation['error'] ?? 'Error validasi PHP.';
+                return $emptyResult;
+            }
+            $renderedHtml = (string) ($validation['output'] ?? '');
+            if (trim($renderedHtml) === '') {
+                $renderedHtml = (string) File::get($fullPath);
+            }
+        } else {
+            $renderedHtml = (string) File::get($fullPath);
+        }
+
+        // Hitung isi konten utama di luar <header>, <nav>, <footer>, <script>, dan <style>
+        $mainHtml = preg_replace('/<!--[\s\S]*?-->/', '', $renderedHtml) ?? $renderedHtml;
+        $mainHtml = preg_replace('/<(header|nav|footer|script|style)\b[^>]*>[\s\S]*?<\/\1>/is', '', $mainHtml) ?? $mainHtml;
+
+        $sectionCount = (int) preg_match_all('/<(?:section|article)\b/i', $mainHtml);
+        $visibleMainText = html_entity_decode(strip_tags($mainHtml), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $visibleMainText = trim((string) preg_replace('/\s+/u', ' ', $visibleMainText));
+        $mainContentChars = mb_strlen($visibleMainText, 'UTF-8');
+
+        $hasEmojis = AiSkillsPrompt::containsRawEmoji($renderedHtml);
+
+        // Deteksi tautan ke halaman .php/.html lokal yang belum dibuat di folder public/
+        $missingLinkedPages = [];
+        $storagePath = $project->absolute_storage_path;
+        if (preg_match_all('/href=["\']\/?(?!(?:https?:|mailto:|tel:|#|javascript:))([a-zA-Z0-9_\-\/]+\.(?:php|html))(?:\?[^"\']*)?(?:#[^"\']*)?["\']/i', $renderedHtml, $linkMatches)) {
+            foreach ($linkMatches[1] as $linked) {
+                $cleanTarget = ltrim(str_replace('\\', '/', $linked), '/');
+                if (str_starts_with($cleanTarget, 'public/')) {
+                    $cleanTarget = substr($cleanTarget, 7);
+                }
+                if (in_array($cleanTarget, ['index.php', 'index.html'], true) || str_contains($cleanTarget, '..')) {
+                    continue;
+                }
+                if (!File::exists("{$storagePath}/public/{$cleanTarget}") && !File::exists("{$storagePath}/{$cleanTarget}")) {
+                    $missingLinkedPages[] = 'public/' . $cleanTarget;
+                }
+            }
+        }
+        $missingLinkedPages = array_values(array_unique($missingLinkedPages));
+
+        return [
+            'ok' => true,
+            'error' => null,
+            'rendered_html' => $renderedHtml,
+            'main_content_chars' => $mainContentChars,
+            'section_count' => $sectionCount,
+            'has_emojis' => $hasEmojis,
+            'missing_linked_pages' => $missingLinkedPages,
+        ];
+    }
+
+    /**
      * Menjalankan smoke-test eksekusi GET terisolasi untuk mendeteksi error runtime/PDO sebelum selesai.
      *
-     * @return array{ok: bool, error: ?string}
+     * @return array{ok: bool, error: ?string, output?: string}
      */
     private function runRuntimeSmokeTest(Project $project, string $fullPath, string $normalizedRel): array
     {
@@ -277,11 +368,13 @@ PHP;
                 require $__workspaceFile;
             })($fullPath);
 
+            $chunks = [];
             while (ob_get_level() > $startObLevel) {
-                @ob_end_clean();
+                array_unshift($chunks, (string) ob_get_clean());
             }
+            $output = implode('', $chunks);
 
-            return ['ok' => true, 'error' => null];
+            return ['ok' => true, 'error' => null, 'output' => $output];
         } catch (Throwable $e) {
             while (ob_get_level() > $startObLevel) {
                 @ob_end_clean();

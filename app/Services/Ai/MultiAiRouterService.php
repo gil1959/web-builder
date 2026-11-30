@@ -175,7 +175,7 @@ class MultiAiRouterService
                                 'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
                             ])
                             ->withToken($apiKey)
-                            ->timeout(300);
+                            ->timeout(600);
 
                         if ($isGemini) {
                             $requestHttp = $requestHttp->withHeaders(['x-goog-api-key' => $apiKey]);
@@ -429,7 +429,7 @@ class MultiAiRouterService
                             $geminiReq = Http::withoutVerifying()
                                 ->withHeaders(['x-goog-api-key' => $apiKey])
                                 ->withOptions(['force_ip_resolve' => 'v4', 'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4, CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1]])
-                                ->timeout(300);
+                                ->timeout(600);
 
                             $response = $geminiReq->post($nativeEndpoint, $geminiPayload);
 
@@ -505,7 +505,7 @@ class MultiAiRouterService
                         $requestHttp = Http::withoutVerifying()
                             ->withOptions(['force_ip_resolve' => 'v4', 'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4]])
                             ->withToken($apiKey)
-                            ->timeout(300);
+                            ->timeout(600);
 
                         if ($isGemini) {
                             $requestHttp = $requestHttp->withHeaders(['x-goog-api-key' => $apiKey]);
@@ -647,7 +647,7 @@ class MultiAiRouterService
                         CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
                     ],
                 ])
-                ->timeout(300);
+                ->timeout(600);
 
             $response = $geminiReq->post($nativeEndpoint, $geminiPayload);
 
@@ -733,7 +733,7 @@ class MultiAiRouterService
     private function resolveGeminiMaxOutputTokens(string $model): int
     {
         $lower = strtolower($model);
-        if (str_contains($lower, 'flash-lite') || str_contains($lower, 'gemma')) {
+        if (str_contains($lower, 'gemma')) {
             return 16384;
         }
         return 32768;
@@ -878,7 +878,7 @@ class MultiAiRouterService
                     'force_ip_resolve' => 'v4',
                     'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
                 ])
-                ->timeout(300);
+                ->timeout(600);
 
             $response = $http->post($endpoint, $payload);
 
@@ -961,6 +961,9 @@ class MultiAiRouterService
                 $retryPayload['max_completion_tokens'] = min((int) $retryPayload['max_tokens'], 8192);
                 unset($retryPayload['max_tokens'], $retryPayload['temperature']);
                 $changed = true;
+            } elseif (isset($retryPayload['max_tokens']) && (int) $retryPayload['max_tokens'] > 8192) {
+                $retryPayload['max_tokens'] = 8192;
+                $changed = true;
             } elseif (isset($retryPayload['max_tokens']) && (int) $retryPayload['max_tokens'] > 4096) {
                 $retryPayload['max_tokens'] = 4096;
                 $changed = true;
@@ -975,7 +978,12 @@ class MultiAiRouterService
         }
 
         if ($changed) {
-            return $requestHttp->post($endpoint, $retryPayload);
+            $retryResp = $requestHttp->post($endpoint, $retryPayload);
+            if ($retryResp->status() === 400 && isset($retryPayload['max_tokens']) && (int) $retryPayload['max_tokens'] > 4096) {
+                $retryPayload['max_tokens'] = 4096;
+                return $requestHttp->post($endpoint, $retryPayload);
+            }
+            return $retryResp;
         }
 
         return $response;
@@ -1053,7 +1061,7 @@ class MultiAiRouterService
                 'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
             ])
             ->withToken($apiKey)
-            ->timeout(300)
+            ->timeout(600)
             ->post($endpoint, $payload);
 
         if (!$response->successful()) {
@@ -1312,7 +1320,8 @@ class MultiAiRouterService
             $payload['max_completion_tokens'] = 16384;
         } else {
             $payload['temperature'] = 0.2;
-            $payload['max_tokens'] = 8192;
+            $isHardCapped8k = str_contains($u, 'deepseek.com') || str_contains($u, 'groq.com');
+            $payload['max_tokens'] = $isHardCapped8k ? 8192 : 16384;
         }
 
         if (!empty($tools)) {

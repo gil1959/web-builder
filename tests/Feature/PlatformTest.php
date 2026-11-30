@@ -567,6 +567,26 @@ class PlatformTest extends TestCase
                         'function' => [
                             'name' => 'write_file',
                             'arguments' => json_encode([
+                                'relative_path' => 'includes/db.php',
+                                'content' => "<?php\n\$pdo = new PDO('sqlite:' . __DIR__ . '/../database/database.sqlite');\n\$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);\n\$pdo->exec('CREATE TABLE IF NOT EXISTS products (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, price INTEGER)');\n",
+                            ]),
+                        ],
+                    ],
+                    [
+                        'id' => 'c1_api',
+                        'function' => [
+                            'name' => 'write_file',
+                            'arguments' => json_encode([
+                                'relative_path' => 'public/api.php',
+                                'content' => "<?php\nrequire_once __DIR__ . '/../includes/db.php';\nheader('Content-Type: application/json');\necho json_encode(['status' => 'ok', 'items' => []]);\n",
+                            ]),
+                        ],
+                    ],
+                    [
+                        'id' => 'c1_idx',
+                        'function' => [
+                            'name' => 'write_file',
+                            'arguments' => json_encode([
                                 'relative_path' => 'public/index.php',
                                 'content' => '<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Aplikasi Pengujian Penuh</title></head><body><header><nav>Toko Online Modern</nav></header><main><section><h1>Aplikasi Pengujian Penuh</h1><p>Katalog barang, sistem kasir sederhana, dan laporan penjualan real-time terintegrasi SQLite.</p></section></main><footer><p>Copyright Aplikasi Pengujian Penuh</p></footer></body></html>',
                             ]),
@@ -819,6 +839,26 @@ class PlatformTest extends TestCase
                 'content' => 'Halaman dibuat.',
                 'tool_calls' => [
                     [
+                        'id' => 'cmd_db',
+                        'function' => [
+                            'name' => 'write_file',
+                            'arguments' => json_encode([
+                                'relative_path' => 'includes/db.php',
+                                'content' => "<?php\n\$pdo = new PDO('sqlite:' . __DIR__ . '/../database/database.sqlite');\n\$pdo->exec('CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, title TEXT)');\n",
+                            ]),
+                        ],
+                    ],
+                    [
+                        'id' => 'cmd_api',
+                        'function' => [
+                            'name' => 'write_file',
+                            'arguments' => json_encode([
+                                'relative_path' => 'public/api.php',
+                                'content' => "<?php\nrequire_once __DIR__ . '/../includes/db.php';\necho json_encode(['status' => 'ok', 'data' => []]);\n",
+                            ]),
+                        ],
+                    ],
+                    [
                         'id' => 'cmd1',
                         'function' => [
                             'name' => 'write_file',
@@ -900,6 +940,26 @@ class PlatformTest extends TestCase
             'message' => [
                 'content' => 'Selesai.',
                 'tool_calls' => [
+                    [
+                        'id' => 'cred_db',
+                        'function' => [
+                            'name' => 'write_file',
+                            'arguments' => json_encode([
+                                'relative_path' => 'includes/db.php',
+                                'content' => "<?php\n\$pdo = new PDO('sqlite:' . __DIR__ . '/../database/database.sqlite');\n\$pdo->exec('CREATE TABLE IF NOT EXISTS entries (id INTEGER PRIMARY KEY, name TEXT)');\n",
+                            ]),
+                        ],
+                    ],
+                    [
+                        'id' => 'cred_api',
+                        'function' => [
+                            'name' => 'write_file',
+                            'arguments' => json_encode([
+                                'relative_path' => 'public/api.php',
+                                'content' => "<?php\nrequire_once __DIR__ . '/../includes/db.php';\necho json_encode(['status' => 'ok', 'entries' => []]);\n",
+                            ]),
+                        ],
+                    ],
                     [
                         'id' => 'cred1',
                         'function' => [
@@ -1327,6 +1387,26 @@ class PlatformTest extends TestCase
                     'content' => 'Halaman promosi Kos Melati Indah telah selesai dibuat sesuai PRD.',
                     'tool_calls' => [
                         [
+                            'id' => 'call_rel_db',
+                            'function' => [
+                                'name' => 'write_file',
+                                'arguments' => json_encode([
+                                    'relative_path' => 'includes/db.php',
+                                    'content' => "<?php\n\$pdo = new PDO('sqlite:' . __DIR__ . '/../database/database.sqlite');\n\$pdo->exec('CREATE TABLE IF NOT EXISTS rooms (id INTEGER PRIMARY KEY, title TEXT)');\n",
+                                ]),
+                            ],
+                        ],
+                        [
+                            'id' => 'call_rel_api',
+                            'function' => [
+                                'name' => 'write_file',
+                                'arguments' => json_encode([
+                                    'relative_path' => 'public/api.php',
+                                    'content' => "<?php\nrequire_once __DIR__ . '/../includes/db.php';\necho json_encode(['status' => 'ok', 'rooms' => []]);\n",
+                                ]),
+                            ],
+                        ],
+                        [
                             'id' => 'call_rel_2',
                             'function' => [
                                 'name' => 'write_file',
@@ -1543,16 +1623,38 @@ class PlatformTest extends TestCase
                         'usage' => ['total_tokens' => 900],
                         'message' => [
                             'content' => 'Website Klinik Amanah Failover selesai dibuat.',
-                            'tool_calls' => [[
-                                'id' => 'fo_call_1',
-                                'function' => [
-                                    'name' => 'write_file',
-                                    'arguments' => json_encode([
-                                        'relative_path' => 'public/index.php',
-                                        'content' => '<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Klinik Amanah Failover</title></head><body><header><nav>Klinik Amanah</nav></header><main><section><h1>Layanan Kesehatan</h1><p>Pendaftaran pasien online, jadwal dokter spesialis, dan informasi fasilitas lengkap.</p></section></main><footer><p>Klinik Amanah</p></footer></body></html>',
-                                    ]),
+                            'tool_calls' => [
+                                [
+                                    'id' => 'fo_call_db',
+                                    'function' => [
+                                        'name' => 'write_file',
+                                        'arguments' => json_encode([
+                                            'relative_path' => 'includes/db.php',
+                                            'content' => "<?php\n\$pdo = new PDO('sqlite:' . __DIR__ . '/../database/database.sqlite');\n\$pdo->exec('CREATE TABLE IF NOT EXISTS doctors (id INTEGER PRIMARY KEY, name TEXT)');\n",
+                                        ]),
+                                    ],
                                 ],
-                            ]],
+                                [
+                                    'id' => 'fo_call_api',
+                                    'function' => [
+                                        'name' => 'write_file',
+                                        'arguments' => json_encode([
+                                            'relative_path' => 'public/api.php',
+                                            'content' => "<?php\nrequire_once __DIR__ . '/../includes/db.php';\necho json_encode(['status' => 'ok', 'doctors' => []]);\n",
+                                        ]),
+                                    ],
+                                ],
+                                [
+                                    'id' => 'fo_call_1',
+                                    'function' => [
+                                        'name' => 'write_file',
+                                        'arguments' => json_encode([
+                                            'relative_path' => 'public/index.php',
+                                            'content' => '<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Klinik Amanah Failover</title></head><body><header><nav>Klinik Amanah</nav></header><main><section><h1>Layanan Kesehatan</h1><p>Pendaftaran pasien online, jadwal dokter spesialis, dan informasi fasilitas lengkap.</p></section></main><footer><p>Klinik Amanah</p></footer></body></html>',
+                                        ]),
+                                    ],
+                                ],
+                            ],
                         ],
                     ];
                 }
@@ -2058,16 +2160,38 @@ PHP;
                         'usage' => ['total_tokens' => 600],
                         'message' => [
                             'content' => 'Berkas public/index.php berhasil diperbaiki.',
-                            'tool_calls' => [[
-                                'id' => 'call_fixed_2',
-                                'function' => [
-                                    'name' => 'write_file',
-                                    'arguments' => json_encode([
-                                        'relative_path' => 'public/index.php',
-                                        'content' => $fixedPhp,
-                                    ]),
+                            'tool_calls' => [
+                                [
+                                    'id' => 'call_fixed_db',
+                                    'function' => [
+                                        'name' => 'write_file',
+                                        'arguments' => json_encode([
+                                            'relative_path' => 'includes/db.php',
+                                            'content' => "<?php\n\$pdo = new PDO('sqlite:' . __DIR__ . '/../database/database.sqlite');\n\$pdo->exec('CREATE TABLE IF NOT EXISTS kamars (id INTEGER PRIMARY KEY AUTOINCREMENT, nama TEXT)');\n",
+                                        ]),
+                                    ],
                                 ],
-                            ]],
+                                [
+                                    'id' => 'call_fixed_api',
+                                    'function' => [
+                                        'name' => 'write_file',
+                                        'arguments' => json_encode([
+                                            'relative_path' => 'public/api.php',
+                                            'content' => "<?php\nrequire_once __DIR__ . '/../includes/db.php';\necho json_encode(['status' => 'ok', 'kamars' => []]);\n",
+                                        ]),
+                                    ],
+                                ],
+                                [
+                                    'id' => 'call_fixed_2',
+                                    'function' => [
+                                        'name' => 'write_file',
+                                        'arguments' => json_encode([
+                                            'relative_path' => 'public/index.php',
+                                            'content' => $fixedPhp,
+                                        ]),
+                                    ],
+                                ],
+                            ],
                         ],
                     ];
                 }
@@ -2086,6 +2210,498 @@ PHP;
             $previewRes = $this->get('/workspaces/' . $subdomain);
             $previewRes->assertStatus(200);
             $previewRes->assertSee('Toko Kos Repair Fixed');
+        } finally {
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+        }
+    }
+
+    public function test_create_project_reads_full_md_prd_and_injects_universal_skills_into_design_md(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro', 'ai_credits' => 50000]);
+
+        $template = \App\Models\DesignTemplate::create([
+            'name' => 'Admin Template Khusus Kos',
+            'description' => 'Template admin clean responsive',
+            'category' => 'business',
+            'design_md' => "# Tema Admin Kos\n- Warna Utama: #0284c7\n- Tipografi: Plus Jakarta Sans",
+            'is_active' => true,
+            'created_by' => $admin->id,
+        ]);
+
+        $subdomain = 'tprdmd' . substr(uniqid(), -6);
+        $prdMdContent = "# PRD TOKO KOS NUSANTARA\n\n## 1. Daftar Kamar Kos\n- Filter AC, Non-AC, Kamar Mandi Dalam\n## 2. Formulir Booking Online\n- Simpan ke database SQLite\n## 3. Login Admin Pengelola\n- Halaman panel admin khusus kelola kamar";
+        $uploadedPrd = \Illuminate\Http\UploadedFile::fake()->createWithContent('prd_kos.md', $prdMdContent);
+
+        $capturedUserPrompt = '';
+        $capturedSystemPrompt = '';
+        $mockRouter = \Mockery::mock(\App\Services\Ai\MultiAiRouterService::class);
+        $mockRouter->shouldReceive('chatWithFailover')->once()->andReturnUsing(
+            function ($messages, $tools, $systemPrompt) use (&$capturedUserPrompt, &$capturedSystemPrompt) {
+                $capturedSystemPrompt = $systemPrompt;
+                $capturedUserPrompt = $messages[0]['content'] ?? '';
+
+                return [
+                    'provider_id' => 1,
+                    'provider_used' => 'Mock AI',
+                    'model_used' => 'gemini-3.5-flash-lite',
+                    'usage' => ['total_tokens' => 800],
+                    'message' => [
+                        'content' => 'Aplikasi Toko Kos lengkap dibuat.',
+                        'tool_calls' => [
+                            [
+                                'id' => 'prd_db',
+                                'function' => [
+                                    'name' => 'write_file',
+                                    'arguments' => json_encode([
+                                        'relative_path' => 'includes/db.php',
+                                        'content' => "<?php\n\$pdo = new PDO('sqlite:' . __DIR__ . '/../database/database.sqlite');\n\$pdo->exec('CREATE TABLE IF NOT EXISTS kamars (id INTEGER PRIMARY KEY, nama TEXT, harga INTEGER)');\n",
+                                    ]),
+                                ],
+                            ],
+                            [
+                                'id' => 'prd_api',
+                                'function' => [
+                                    'name' => 'write_file',
+                                    'arguments' => json_encode([
+                                        'relative_path' => 'public/api.php',
+                                        'content' => "<?php\nrequire_once __DIR__ . '/../includes/db.php';\necho json_encode(['status' => 'ok', 'kamars' => []]);\n",
+                                    ]),
+                                ],
+                            ],
+                            [
+                                'id' => 'prd_idx',
+                                'function' => [
+                                    'name' => 'write_file',
+                                    'arguments' => json_encode([
+                                        'relative_path' => 'public/index.php',
+                                        'content' => '<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Toko Kos Nusantara</title></head><body><header><nav>Toko Kos Nusantara</nav></header><main><section><h1>Daftar Kamar Kos Nusantara</h1><p>Filter AC, Non-AC, formulir booking online langsung tersimpan ke SQLite.</p></section></main><footer><p>Toko Kos Nusantara</p></footer></body></html>',
+                                    ]),
+                                ],
+                            ],
+                        ],
+                    ],
+                ];
+            }
+        );
+        $this->app->instance(\App\Services\Ai\MultiAiRouterService::class, $mockRouter);
+
+        try {
+            $res = $this->actingAs($user)->post('/projects', [
+                'name' => 'Toko Kos Nusantara',
+                'subdomain' => $subdomain,
+                'description' => 'Platform manajemen & booking kos eksklusif dekat kampus.',
+                'tech_stack' => 'laravel',
+                'design_template_id' => $template->id,
+                'prd_file' => $uploadedPrd,
+            ], ['Accept' => 'application/json']);
+
+            $res->assertStatus(200);
+            $project = Project::where('subdomain', $subdomain)->first();
+            $this->assertNotNull($project);
+
+            // Verifikasi deskripsi + isi lengkap file PRD.md & skills template admin
+            $this->assertFileExists($project->absolute_storage_path . '/PRD.md');
+            $prdSaved = file_get_contents($project->absolute_storage_path . '/PRD.md');
+            $this->assertStringContainsString('Platform manajemen & booking kos eksklusif dekat kampus.', $prdSaved);
+            $this->assertStringContainsString('Daftar Kamar Kos', $prdSaved);
+            $this->assertStringContainsString('Login Admin Pengelola', $prdSaved);
+
+            $designSaved = file_get_contents($project->absolute_storage_path . '/DESIGN.md');
+            $this->assertStringContainsString('Tema Admin Kos', $designSaved);
+            $this->assertStringContainsString('LARANGAN TOTAL EMOJI UNICODE', $designSaved);
+            $this->assertStringContainsString('RESPONSIVITAS KETAT & ZERO OVERFLOW', $designSaved);
+
+            // Verifikasi AI prompt menerima deskripsi, PRD lengkap, checklist seksi, serta instruksi admin.php & skills
+            $this->assertStringContainsString('Platform manajemen & booking kos eksklusif dekat kampus.', $capturedUserPrompt);
+            $this->assertStringContainsString('Formulir Booking Online', $capturedUserPrompt);
+            $this->assertStringContainsString('public/admin.php', $capturedUserPrompt);
+            $this->assertStringContainsString('LARANGAN TOTAL EMOJI UNICODE', $capturedSystemPrompt);
+
+            // Verifikasi custom Design.md pengguna juga mendapat universal skills
+            $customProject = new Project([
+                'name' => 'Custom Test',
+                'custom_design_md' => '# Custom Style',
+            ]);
+            $generator = app(\App\Services\Ai\ProjectGeneratorService::class);
+            $customSpec = $generator->resolveDesignSpec($customProject);
+            $this->assertStringContainsString('Custom Style', $customSpec);
+            $this->assertStringContainsString('LARANGAN TOTAL EMOJI UNICODE', $customSpec);
+        } finally {
+            $p = Project::where('subdomain', $subdomain)->first();
+            if ($p) {
+                \Illuminate\Support\Facades\File::deleteDirectory($p->absolute_storage_path);
+                $p->delete();
+            }
+            $template->delete();
+        }
+    }
+
+    public function test_project_generator_enforces_fullstack_files_and_does_not_stop_at_index_only(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro', 'ai_credits' => 50000]);
+        $subdomain = 'tfs' . substr(uniqid(), -6);
+
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Sistem Rental Mobil',
+            'subdomain' => $subdomain,
+            'storage_path' => 'workspaces/' . $subdomain,
+            'description' => 'Aplikasi rental mobil lengkap dengan katalog dan booking online.',
+            'requirements' => 'Database armada SQLite, API booking JSON, dan halaman frontend lengkap.',
+            'tech_stack' => 'laravel',
+            'status' => 'generating',
+        ]);
+
+        try {
+            $capturedMissing = [];
+            $mockRouter = \Mockery::mock(\App\Services\Ai\MultiAiRouterService::class);
+            $mockRouter->shouldReceive('chatWithFailover')->once()->andReturn([
+                'provider_id' => 1,
+                'provider_used' => 'Mock AI',
+                'model_used' => 'gemini-3.5-flash-lite',
+                'usage' => ['total_tokens' => 400],
+                'message' => [
+                    'content' => 'Saya menulis frontend dulu.',
+                    'tool_calls' => [[
+                        'id' => 'fs_1',
+                        'function' => [
+                            'name' => 'write_file',
+                            'arguments' => json_encode([
+                                'relative_path' => 'public/index.php',
+                                'content' => '<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Sistem Rental Mobil</title></head><body><header><nav>Rental Mobil</nav></header><main><section><h1>Armada Rental Mobil</h1><p>Pilih armada terbaik dengan harga transparan dan booking instan.</p></section></main><footer><p>Rental Mobil</p></footer></body></html>',
+                            ]),
+                        ],
+                    ]],
+                ],
+            ]);
+
+            $mockRouter->shouldReceive('chatWithToolResults')->once()->andReturnUsing(
+                function ($messages, $tools, $systemPrompt, $toolCalls, $toolResults) use (&$capturedMissing) {
+                    $capturedMissing = $toolResults[0]['result']['missing_requirements'] ?? [];
+
+                    return [
+                        'provider_id' => 1,
+                        'provider_used' => 'Mock AI',
+                        'model_used' => 'gemini-3.5-flash-lite',
+                        'usage' => ['total_tokens' => 600],
+                        'message' => [
+                            'content' => 'Database dan API backend selesai ditambahkan.',
+                            'tool_calls' => [
+                                [
+                                    'id' => 'fs_db',
+                                    'function' => [
+                                        'name' => 'write_file',
+                                        'arguments' => json_encode([
+                                            'relative_path' => 'includes/db.php',
+                                            'content' => "<?php\n\$pdo = new PDO('sqlite:' . __DIR__ . '/../database/database.sqlite');\n\$pdo->exec('CREATE TABLE IF NOT EXISTS cars (id INTEGER PRIMARY KEY, brand TEXT, price INTEGER)');\n",
+                                        ]),
+                                    ],
+                                ],
+                                [
+                                    'id' => 'fs_api',
+                                    'function' => [
+                                        'name' => 'write_file',
+                                        'arguments' => json_encode([
+                                            'relative_path' => 'public/api.php',
+                                            'content' => "<?php\nrequire_once __DIR__ . '/../includes/db.php';\necho json_encode(['status' => 'ok', 'cars' => []]);\n",
+                                        ]),
+                                    ],
+                                ],
+                            ],
+                        ],
+                    ];
+                }
+            );
+
+            $generator = new \App\Services\Ai\ProjectGeneratorService(
+                $mockRouter,
+                new \App\Services\Ai\WorkspaceToolExecutor()
+            );
+
+            $res = $generator->generate($project);
+            $this->assertEquals('success', $res['status']);
+            $this->assertNotEmpty($capturedMissing);
+            $joined = implode(' | ', $capturedMissing);
+            $this->assertStringContainsString('includes/db.php', $joined);
+            $this->assertStringContainsString('public/api.php', $joined);
+            $this->assertFileExists($project->absolute_storage_path . '/public/api.php');
+        } finally {
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+        }
+    }
+
+    public function test_project_generator_rejects_navbar_footer_only_and_emoji_output_then_auto_repairs(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro', 'ai_credits' => 50000]);
+        $subdomain = 'tnav' . substr(uniqid(), -6);
+
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Toko Kos Rapi',
+            'subdomain' => $subdomain,
+            'storage_path' => 'workspaces/' . $subdomain,
+            'description' => 'Website kos lengkap dengan katalog kamar dan kontak.',
+            'requirements' => 'Tampilkan hero, daftar kamar kos, fasilitas, dan booking tanpa emoji.',
+            'tech_stack' => 'laravel',
+            'status' => 'generating',
+        ]);
+
+        try {
+            $navbarFooterOnlyWithEmoji = '<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Toko Kos</title></head><body><div class="marquee">✨ SELAMAT DATANG DI TOKO KOS 🚀</div><header><nav><a href="#">🏠 Beranda</a><a href="#">📞 Kontak</a></nav></header><main></main><footer><p>⏰ Jam Buka 08.00 - 20.00 © 2026 Toko Kos</p></footer></body></html>';
+            $fullCleanHtml = '<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Toko Kos Rapi</title></head><body class="overflow-x-hidden"><header><nav class="max-w-7xl mx-auto px-4"><a href="#kamar">Daftar Kamar</a></nav></header><main><section id="hero"><h1>Temukan Kamar Kos Nyaman</h1><p>Lingkungan aman, Wi-Fi cepat, dan akses mudah dekat kampus utama.</p></section><section id="kamar"><h2>Pilihan Kamar Tersedia</h2><p>Kamar VIP AC dan Standar siap huni hari ini.</p></section></main><footer class="pb-24"><p>Jam Kunjungan 08.00 - 20.00 WIB</p></footer></body></html>';
+
+            $capturedIssues = [];
+            $mockRouter = \Mockery::mock(\App\Services\Ai\MultiAiRouterService::class);
+            $mockRouter->shouldReceive('chatWithFailover')->once()->andReturn([
+                'provider_id' => 1,
+                'provider_used' => 'Mock AI',
+                'model_used' => 'gemini-3.5-flash-lite',
+                'usage' => ['total_tokens' => 500],
+                'message' => [
+                    'content' => 'Frontend awal ditulis.',
+                    'tool_calls' => [
+                        [
+                            'id' => 'nf_db',
+                            'function' => [
+                                'name' => 'write_file',
+                                'arguments' => json_encode([
+                                    'relative_path' => 'includes/db.php',
+                                    'content' => "<?php\n\$pdo = new PDO('sqlite:' . __DIR__ . '/../database/database.sqlite');\n\$pdo->exec('CREATE TABLE IF NOT EXISTS kamars (id INTEGER PRIMARY KEY, nama TEXT)');\n",
+                                ]),
+                            ],
+                        ],
+                        [
+                            'id' => 'nf_api',
+                            'function' => [
+                                'name' => 'write_file',
+                                'arguments' => json_encode([
+                                    'relative_path' => 'public/api.php',
+                                    'content' => "<?php\nrequire_once __DIR__ . '/../includes/db.php';\necho json_encode(['status' => 'ok', 'kamars' => []]);\n",
+                                ]),
+                            ],
+                        ],
+                        [
+                            'id' => 'nf_idx_bad',
+                            'function' => [
+                                'name' => 'write_file',
+                                'arguments' => json_encode([
+                                    'relative_path' => 'public/index.php',
+                                    'content' => $navbarFooterOnlyWithEmoji,
+                                ]),
+                            ],
+                        ],
+                    ],
+                ],
+            ]);
+
+            $mockRouter->shouldReceive('chatWithToolResults')->once()->andReturnUsing(
+                function ($messages, $tools, $systemPrompt, $toolCalls, $toolResults) use (&$capturedIssues, $fullCleanHtml) {
+                    $last = $toolResults[count($toolResults) - 1] ?? [];
+                    $capturedIssues = $last['result']['missing_requirements'] ?? [];
+
+                    return [
+                        'provider_id' => 1,
+                        'provider_used' => 'Mock AI',
+                        'model_used' => 'gemini-3.5-flash-lite',
+                        'usage' => ['total_tokens' => 800],
+                        'message' => [
+                            'content' => 'Seluruh seksi <main> dan ikon SVG responsif selesai diperbaiki.',
+                            'tool_calls' => [[
+                                'id' => 'nf_idx_good',
+                                'function' => [
+                                    'name' => 'write_file',
+                                    'arguments' => json_encode([
+                                        'relative_path' => 'public/index.php',
+                                        'content' => $fullCleanHtml,
+                                    ]),
+                                ],
+                            ]],
+                        ],
+                    ];
+                }
+            );
+
+            $generator = new \App\Services\Ai\ProjectGeneratorService(
+                $mockRouter,
+                new \App\Services\Ai\WorkspaceToolExecutor()
+            );
+
+            $res = $generator->generate($project);
+            $this->assertEquals('success', $res['status']);
+            $issuesJoined = implode(' | ', $capturedIssues);
+            $this->assertStringContainsString('<main>', $issuesJoined);
+            $this->assertStringContainsString('emoji Unicode', $issuesJoined);
+
+            $finalHtml = file_get_contents($project->absolute_storage_path . '/public/index.php');
+            $this->assertStringContainsString('Temukan Kamar Kos Nyaman', $finalHtml);
+            $this->assertFalse(\App\Services\Ai\AiSkillsPrompt::containsRawEmoji($finalHtml));
+        } finally {
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+        }
+    }
+
+    public function test_workspace_chat_accepts_md_file_upload_and_passes_extracted_content_to_ai(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro', 'ai_credits' => 50000]);
+        $subdomain = 'tchatmd' . substr(uniqid(), -6);
+
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Proyek Chat MD',
+            'subdomain' => $subdomain,
+            'storage_path' => 'storage/workspaces/' . $subdomain,
+            'tech_stack' => 'laravel',
+            'status' => 'active',
+        ]);
+
+        try {
+            $pubDir = $project->absolute_storage_path . '/public';
+            \Illuminate\Support\Facades\File::ensureDirectoryExists($pubDir);
+            \Illuminate\Support\Facades\File::put($pubDir . '/index.php', '<!doctype html><html><body><header><nav>Nav</nav></header><main><section><h1>Awal</h1><p>Konten awal proyek web lengkap.</p></section></main><footer>Footer</footer></body></html>');
+
+            $mdAttachment = \Illuminate\Http\UploadedFile::fake()->createWithContent(
+                'prd_tambahan.md',
+                "# FITUR BARU KOS\n- Tambahkan galeri kamar VIP AC dengan harga Rp 1.800.000/bulan.\n- Sediakan tombol booking WhatsApp responsif."
+            );
+
+            $capturedSystemPrompt = '';
+            $mockRouter = \Mockery::mock(\App\Services\Ai\MultiAiRouterService::class);
+            $mockRouter->shouldReceive('chatWithFailover')->once()->andReturnUsing(
+                function ($history, $tools, $systemPrompt) use (&$capturedSystemPrompt) {
+                    $capturedSystemPrompt = $systemPrompt;
+
+                    return [
+                        'provider_used' => 'Mock AI',
+                        'model_used' => 'gemini-3.5-flash-lite',
+                        'usage' => ['total_tokens' => 600],
+                        'message' => [
+                            'content' => 'Fitur dari berkas prd_tambahan.md telah diterapkan pada halaman utama.',
+                            'tool_calls' => [[
+                                'id' => 'cmd_md_1',
+                                'function' => [
+                                    'name' => 'write_file',
+                                    'arguments' => json_encode([
+                                        'relative_path' => 'public/index.php',
+                                        'content' => '<!doctype html><html lang="id"><body><header><nav>Nav</nav></header><main><section><h1>Galeri Kamar VIP AC</h1><p>Harga Rp 1.800.000/bulan dengan fasilitas lengkap.</p></section></main><footer>Footer</footer></body></html>',
+                                    ]),
+                                ],
+                            ]],
+                        ],
+                    ];
+                }
+            );
+            $mockRouter->shouldReceive('chatWithToolResults')->once()->andReturn([
+                'provider_used' => 'Mock AI',
+                'model_used' => 'gemini-3.5-flash-lite',
+                'usage' => ['total_tokens' => 200],
+                'message' => [
+                    'content' => 'Galeri Kamar VIP AC dari dokumen prd_tambahan.md telah berhasil ditambahkan ke public/index.php.',
+                    'tool_calls' => [],
+                ],
+            ]);
+            $this->app->instance(\App\Services\Ai\MultiAiRouterService::class, $mockRouter);
+
+            $res = $this->actingAs($user)->post("/workspace/{$subdomain}/chat", [
+                'prompt' => 'Tolong baca dan terapkan file PRD .md ini',
+                'files' => [$mdAttachment],
+            ], ['Accept' => 'application/json']);
+
+            $res->assertStatus(200);
+            $res->assertJsonPath('status', 'success');
+            $this->assertStringContainsString('FITUR BARU KOS', $capturedSystemPrompt);
+            $this->assertStringContainsString('Rp 1.800.000/bulan', $capturedSystemPrompt);
+        } finally {
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+        }
+    }
+
+    public function test_workspace_chat_retries_when_first_model_returns_empty_without_file_changes(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro', 'ai_credits' => 50000]);
+        $subdomain = 'tchatretry' . substr(uniqid(), -6);
+
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Proyek Chat Retry',
+            'subdomain' => $subdomain,
+            'storage_path' => 'storage/workspaces/' . $subdomain,
+            'tech_stack' => 'laravel',
+            'status' => 'active',
+        ]);
+
+        try {
+            $pubDir = $project->absolute_storage_path . '/public';
+            \Illuminate\Support\Facades\File::ensureDirectoryExists($pubDir);
+            \Illuminate\Support\Facades\File::put($pubDir . '/index.php', '<!doctype html><html><body><header><nav>Nav</nav></header><main></main><footer>Footer</footer></body></html>');
+
+            $callCount = 0;
+            $capturedExcluded = [];
+            $mockRouter = \Mockery::mock(\App\Services\Ai\MultiAiRouterService::class);
+            $mockRouter->shouldReceive('chatWithFailover')->twice()->andReturnUsing(
+                function ($history, $tools, $systemPrompt, $attachments = [], $excluded = []) use (&$callCount, &$capturedExcluded) {
+                    $callCount++;
+                    $capturedExcluded = $excluded;
+                    if ($callCount === 1) {
+                        return [
+                            'provider_id' => 11,
+                            'provider_used' => 'Mock Empty',
+                            'model_used' => 'model-kosong',
+                            'usage' => ['total_tokens' => 50],
+                            'message' => ['content' => '', 'tool_calls' => []],
+                        ];
+                    }
+
+                    return [
+                        'provider_id' => 22,
+                        'provider_used' => 'Mock Healthy',
+                        'model_used' => 'model-sehat',
+                        'usage' => ['total_tokens' => 500],
+                        'message' => [
+                            'content' => 'Halaman diperbaiki.',
+                            'tool_calls' => [[
+                                'id' => 'retry_fix_1',
+                                'function' => [
+                                    'name' => 'write_file',
+                                    'arguments' => json_encode([
+                                        'relative_path' => 'public/index.php',
+                                        'content' => '<!doctype html><html lang="id"><body><header><nav>Nav</nav></header><main><section><h1>Katalog Lengkap Tersedia</h1><p>Isi seksi utama berhasil dirender sesuai PRD.</p></section></main><footer>Footer</footer></body></html>',
+                                    ]),
+                                ],
+                            ]],
+                        ],
+                    ];
+                }
+            );
+            $mockRouter->shouldReceive('chatWithToolResults')->once()->andReturn([
+                'provider_id' => 22,
+                'provider_used' => 'Mock Healthy',
+                'model_used' => 'model-sehat',
+                'usage' => ['total_tokens' => 200],
+                'message' => [
+                    'content' => 'Seksi katalog utama di public/index.php telah diisi lengkap sesuai PRD.',
+                    'tool_calls' => [],
+                ],
+            ]);
+            $this->app->instance(\App\Services\Ai\MultiAiRouterService::class, $mockRouter);
+
+            $res = $this->actingAs($user)->postJson("/workspace/{$subdomain}/chat", [
+                'prompt' => 'kok cuman navbar sama footer? cek prd tadi saya dong',
+            ]);
+
+            $res->assertStatus(200);
+            $res->assertJsonPath('status', 'success');
+            $this->assertContains('11:model-kosong', $capturedExcluded);
+            $this->assertStringContainsString('Katalog Lengkap Tersedia', file_get_contents($pubDir . '/index.php'));
         } finally {
             \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
             $project->delete();

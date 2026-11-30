@@ -46,10 +46,13 @@ class ProjectContextService
                 $path = $att['path'] ?? '';
                 $mime = $att['mime_type'] ?? '';
                 $isImg = str_starts_with($mime, 'image/');
-                $typeLabel = $isImg ? '🖼️ GAMBAR' : '📄 Dokumen';
+                $typeLabel = $isImg ? '[GAMBAR]' : '[DOKUMEN]';
                 $entry .= "  * {$typeLabel} `{$name}` — Path Upload: `{$path}` — URL Web: `{$url}` — MIME: {$mime}\n";
                 if ($isImg) {
-                    $entry .= "    → AI WAJIB: Panggil save_uploaded_image(source_upload_path='{$path}', destination_path='public/images/{$name}') lalu pasang URL hasilnya di kode HTML!\n";
+                    $entry .= "    -> AI WAJIB: Panggil save_uploaded_image(source_upload_path='{$path}', destination_path='public/images/{$name}') lalu pasang URL hasilnya di kode HTML!\n";
+                } elseif (!empty($att['extracted_text'])) {
+                    $excerpt = mb_substr((string) $att['extracted_text'], 0, 8000, 'UTF-8');
+                    $entry .= "    -> Ringkasan Isi Dokumen:\n```\n{$excerpt}\n```\n";
                 }
             }
         }
@@ -67,12 +70,16 @@ class ProjectContextService
 
         $designMd = '';
         if (File::exists("{$storagePath}/DESIGN.md")) {
-            $designMd = substr(File::get("{$storagePath}/DESIGN.md"), 0, 3000);
+            $designMd = mb_substr(File::get("{$storagePath}/DESIGN.md"), 0, 12000, 'UTF-8');
         } elseif (!empty($project->custom_design_md)) {
-            $designMd = substr($project->custom_design_md, 0, 3000);
+            $designMd = mb_substr($project->custom_design_md, 0, 12000, 'UTF-8');
         }
 
-        $prdText = !empty($project->requirements) ? $project->requirements : $project->description;
+        $descText = trim((string) ($project->description ?? ''));
+        $reqText = trim((string) ($project->requirements ?? ''));
+        if ($reqText === '' && File::exists("{$storagePath}/PRD.md")) {
+            $reqText = mb_substr((string) File::get("{$storagePath}/PRD.md"), 0, 60000, 'UTF-8');
+        }
 
         $content = <<<MARKDOWN
 # DOKUMEN SPESIFIKASI & KONTEKS PERMANEN PROYEK
@@ -84,8 +91,12 @@ Dokumen ini adalah acuan permanen (single source of truth) untuk seluruh agen AI
 - **Teknologi / Stack:** {$project->tech_stack}
 - **Tanggal Dibuat:** {$project->created_at}
 
-## 2. PRD & Persyaratan Asli Pengguna
-{$prdText}
+## 2. Deskripsi & PRD Asli Pengguna
+### Deskripsi Aplikasi
+{$descText}
+
+### Persyaratan & Dokumen PRD Lengkap
+{$reqText}
 
 ## 3. Spesifikasi Desain & Visual (DESIGN.md)
 {$designMd}
@@ -106,7 +117,13 @@ MARKDOWN;
 
         $activeCode = '';
         if (File::exists("{$storagePath}/{$primaryFile}")) {
-            $activeCode = substr(File::get("{$storagePath}/{$primaryFile}"), 0, 22000);
+            $activeCode = mb_substr(File::get("{$storagePath}/{$primaryFile}"), 0, 45000, 'UTF-8');
+        }
+
+        $prdSection = '';
+        if (File::exists("{$storagePath}/PRD.md")) {
+            $prdContent = mb_substr(File::get("{$storagePath}/PRD.md"), 0, 40000, 'UTF-8');
+            $prdSection = "\nDOKUMEN PRD RESMI PROYEK (PRD.MD):\n{$prdContent}\n";
         }
 
         // Daftar aset publik (uploads + images)
@@ -126,14 +143,22 @@ MARKDOWN;
         // Bagian lampiran baru dari chat ini — SANGAT PENTING untuk AI
         $uploadedDoc = '';
         $hasImages = false;
+        $hasTextDocs = false;
         if (!empty($clientAttachments)) {
             $uploadedDoc = "TINDAKAN WAJIB - BERKAS ATAU FOTO BARU YANG DILAMPIRKAN PENGGUNA PADA CHAT INI:\n";
             foreach ($clientAttachments as $att) {
                 $mime = $att['mime_type'] ?? '';
                 $isImg = str_starts_with($mime, 'image/');
                 $typeLabel = $isImg ? '[GAMBAR]' : '[DOKUMEN]';
-                if ($isImg) $hasImages = true;
+                if ($isImg) {
+                    $hasImages = true;
+                }
                 $uploadedDoc .= "  {$typeLabel} Nama: {$att['name']} | Path Upload: {$att['path']} | URL Web: {$att['url']}\n";
+                if (!$isImg && !empty($att['extracted_text'])) {
+                    $hasTextDocs = true;
+                    $docBody = mb_substr((string) $att['extracted_text'], 0, 40000, 'UTF-8');
+                    $uploadedDoc .= "\n--- ISI LENGKAP DOKUMEN LAMPIRAN: {$att['name']} ---\n{$docBody}\n--- AKHIR DOKUMEN ---\n";
+                }
             }
             if ($hasImages) {
                 $uploadedDoc .= "\nPANDUAN PENERAPAN FOTO/GAMBAR PENGGUNA:\n";
@@ -142,13 +167,20 @@ MARKDOWN;
                 $uploadedDoc .= "- Anda juga dapat memanggil 'save_uploaded_image' untuk menyalin foto ke public/images/logo.png, NAMUN Anda HARUS memastikan kode HTML pada {$primaryFile} juga diperbarui agar gambar langsung tampil di pratinjau!\n";
                 $uploadedDoc .= "- JANGAN PERNAH hanya menyebut gambar ada tanpa memperbarui kode HTML. Kode berkas utama WAJIB diubah agar gambar langsung muncul di pratinjau!\n";
             }
+            if ($hasTextDocs) {
+                $uploadedDoc .= "\nPANDUAN PENERAPAN DOKUMEN LAMPIRAN (.MD / .TXT / .DOCX / .PDF):\n";
+                $uploadedDoc .= "- Anda WAJIB membaca seluruh isi dokumen di atas dan langsung mengimplementasikan fitur/seksi/perubahan yang diminta ke kode proyek (`public/index.php`, `includes/db.php`, `public/api.php`, dll) menggunakan tool `write_file` atau `patch_file`.\n";
+            }
         }
 
+        $universalSkills = AiSkillsPrompt::universalUiAndEngineeringSkills();
+
         $systemPrompt = config('ai_agent.system_prompt') . "\n\n" .
+            $universalSkills . "\n\n" .
             "====================================================================\n" .
             "SPESIFIKASI & MEMORI KONTEKS PERMANEN PROYEK (WAJIB DIPATUHI):\n" .
             "====================================================================\n" .
-            $contextMd . "\n\n" .
+            $contextMd . "\n" . $prdSection . "\n" .
             "--------------------------------------------------------------------\n" .
             "STATUS RUANG KERJA AKTIF SAAT INI:\n" .
             "- Berkas Utama yang Sedang Berjalan: {$primaryFile}\n" .

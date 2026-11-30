@@ -694,7 +694,7 @@ export default function Builder({
                             type="file"
                             ref={fileInputRef}
                             multiple
-                            accept="image/*,.pdf,.doc,.docx,.txt,.csv,.json,.zip"
+                            accept="image/*,.md,.markdown,.pdf,.doc,.docx,.txt,.csv,.json,.zip"
                             onChange={handleFileSelect}
                             className="hidden"
                         />
@@ -761,7 +761,7 @@ export default function Builder({
                                     type="button"
                                     onClick={() => {
                                         if (fileInputRef.current) {
-                                            fileInputRef.current.accept = "image/*,.pdf,.doc,.docx,.txt,.csv,.json,.zip";
+                                            fileInputRef.current.accept = "image/*,.md,.markdown,.pdf,.doc,.docx,.txt,.csv,.json,.zip";
                                             fileInputRef.current.click();
                                         }
                                     }}
@@ -799,7 +799,7 @@ export default function Builder({
                             </button>
                         </form>
                         <div className="flex items-center justify-between mt-2 text-[11px] text-slate-400">
-                            <span>Tekan Enter untuk kirim • Mendukung upload foto & dokumen</span>
+                            <span>Tekan Enter untuk kirim • Mendukung upload foto, .md & dokumen</span>
                             <span className="flex items-center space-x-1 font-mono text-slate-600">
                                 <Coins className="w-3 h-3 text-amber-500" />
                                 <span>Sisa Kredit: {Number(currentCredits).toLocaleString('id-ID')}</span>
