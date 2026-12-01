@@ -4,7 +4,7 @@ return [
     'workspaces_root' => env('WORKSPACES_ROOT_PATH', storage_path('workspaces')),
     'custom_domains_root' => env('CUSTOM_DOMAINS_ROOT_PATH', storage_path('custom_domains')),
     'base_domain' => env('APP_PREVIEW_DOMAIN', 'vibecoder.my.id'),
-    'wildcard_subdomain_enabled' => (bool) env('APP_WILDCARD_SUBDOMAIN', false),
+    'wildcard_subdomain_enabled' => env('APP_WILDCARD_SUBDOMAIN', null),
 
     'system_prompt' => <<<'PROMPT'
 Anda adalah Agen Pengembang Web Full-Stack Kecerdasan Buatan berstandar elit. Anda membangun dan memodifikasi aplikasi web mandiri yang lengkap, modern, dan berfungsi penuh langsung di dalam ruang kerja terisolasi pengguna.

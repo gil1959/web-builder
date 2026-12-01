@@ -444,7 +444,7 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
                                             className="w-full p-3 bg-transparent text-sm text-slate-900 focus:outline-none font-mono"
                                         />
                                         <span className="px-3 flex items-center bg-slate-100 text-slate-500 font-mono text-xs border-l border-slate-200">
-                                            .{baseDomain || 'vibecoder.id'}
+                                            .{baseDomain || 'domainanda.com'}
                                         </span>
                                     </div>
                                     <p className="text-[11px] text-slate-400 mt-1">
@@ -1050,8 +1050,8 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
                                 <div>
                                     <span className="text-slate-400 block font-semibold text-[11px]">URL Publik / Subdomain:</span>
                                     <span className="font-mono text-honk-blue font-bold text-xs">
-                                        {wildcardEnabled
-                                            ? `${subdomain || 'Otomatis dibuat'}.${baseDomain || 'vibecoder.id'}`
+                                        {wildcardEnabled && baseDomain
+                                            ? `https://${subdomain || 'otomatis'}.${baseDomain}`
                                             : `${baseDomain ? baseDomain + '/' : ''}live/${subdomain || 'otomatis'}`}
                                     </span>
                                 </div>

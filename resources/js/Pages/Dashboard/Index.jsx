@@ -109,13 +109,13 @@ export default function Index({ projects = [], maxProjects = 1, canCreate = true
                                                 {project.name}
                                             </h3>
                                             <a
-                                                href={project.live_url || (wildcardEnabled ? `https://${project.subdomain}.${baseDomain || 'vibecoder.id'}` : `/live/${project.subdomain}`)}
+                                                href={project.live_url || (wildcardEnabled && baseDomain ? `https://${project.subdomain}.${baseDomain}` : `/live/${project.subdomain}`)}
                                                 target="_blank"
                                                 rel="noopener noreferrer"
                                                 className="text-xs text-honk-blue font-mono font-semibold mt-0.5 hover:underline inline-block"
                                             >
-                                                {project.display_domain || (wildcardEnabled
-                                                    ? `${project.subdomain}.${baseDomain || 'vibecoder.id'}`
+                                                {project.display_domain || (wildcardEnabled && baseDomain
+                                                    ? `${project.subdomain}.${baseDomain}`
                                                     : `${baseDomain ? baseDomain + '/' : ''}live/${project.subdomain}`)}
                                             </a>
                                         </div>
@@ -174,7 +174,7 @@ export default function Index({ projects = [], maxProjects = 1, canCreate = true
 
                                 <div className="mt-6 pt-4 border-t border-slate-100 flex items-center justify-between gap-3">
                                     <a
-                                        href={project.live_url || (wildcardEnabled ? `https://${project.subdomain}.${baseDomain || 'vibecoder.id'}` : `/live/${project.subdomain}`)}
+                                        href={project.live_url || (wildcardEnabled && baseDomain ? `https://${project.subdomain}.${baseDomain}` : `/live/${project.subdomain}`)}
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         className="text-xs text-slate-600 hover:text-honk-blue font-semibold flex items-center space-x-1 transition"

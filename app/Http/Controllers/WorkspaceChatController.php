@@ -53,7 +53,7 @@ class WorkspaceChatController extends Controller
         $provisioner = app(\App\Services\Hosting\SubdomainProvisioner::class);
         $requestHost = request()->getHost();
         $previewUrl = url("/workspaces/{$project->subdomain}");
-        $wildcardEnabled = $provisioner->isRealSubdomainEnabled();
+        $wildcardEnabled = $provisioner->isRealSubdomainEnabled($requestHost);
         $baseDomain = $provisioner->getRootDomain($requestHost);
         $liveUrl = $provisioner->getProjectLiveUrl($project, $requestHost);
         $displayDomain = $provisioner->getProjectDisplayDomain($project, $requestHost);

@@ -37,12 +37,6 @@ class SubdomainProvisioner
     {
         $saved = $this->settings->getGroup('hosting_subdomain', []);
 
-        $defaultMode = config('ai_agent.wildcard_subdomain_enabled', false) ? 'subdomain_wildcard' : 'path_live';
-        $mode = trim((string) ($saved['mode'] ?? ''));
-        if (!in_array($mode, ['path_live', 'subdomain_wildcard', 'subdomain_cpanel'], true)) {
-            $mode = $defaultMode;
-        }
-
         $rootDomain = $this->normalizeDomain($saved['root_domain'] ?? '');
         if ($rootDomain === '') {
             $envBase = $this->normalizeDomain((string) config('ai_agent.base_domain', ''));
@@ -54,15 +48,31 @@ class SubdomainProvisioner
             $normReq = $this->normalizeDomain($requestHost);
             $appHost = $this->normalizeDomain((string) parse_url((string) config('app.url'), PHP_URL_HOST));
 
-            if ($normReq !== '' && !in_array($normReq, ['localhost', '127.0.0.1'], true)) {
+            if ($normReq !== '' && !in_array($normReq, ['localhost', '127.0.0.1', '::1'], true)) {
                 $rootDomain = $normReq;
-            } elseif ($appHost !== '' && !in_array($appHost, ['localhost', '127.0.0.1'], true)) {
+            } elseif ($appHost !== '' && !in_array($appHost, ['localhost', '127.0.0.1', '::1'], true)) {
                 $rootDomain = $appHost;
             } elseif ($normReq !== '') {
                 $rootDomain = $normReq;
             } else {
                 $rootDomain = $appHost ?: 'localhost';
             }
+        }
+
+        $isRealProductionDomain = $rootDomain !== ''
+            && !in_array($rootDomain, ['localhost', '127.0.0.1', '::1'], true)
+            && !filter_var($rootDomain, FILTER_VALIDATE_IP);
+
+        $envWildcard = config('ai_agent.wildcard_subdomain_enabled');
+        if ($envWildcard !== null && $envWildcard !== '') {
+            $defaultMode = filter_var($envWildcard, FILTER_VALIDATE_BOOLEAN) ? 'subdomain_wildcard' : 'path_live';
+        } else {
+            $defaultMode = $isRealProductionDomain ? 'subdomain_wildcard' : 'path_live';
+        }
+
+        $mode = trim((string) ($saved['mode'] ?? ''));
+        if (!in_array($mode, ['path_live', 'subdomain_wildcard', 'subdomain_cpanel'], true)) {
+            $mode = $defaultMode;
         }
 
         $rawToken = (string) ($saved['cpanel_api_token'] ?? '');
@@ -146,9 +156,9 @@ class SubdomainProvisioner
         return $this->getPublicConfig();
     }
 
-    public function isRealSubdomainEnabled(): bool
+    public function isRealSubdomainEnabled(?string $requestHost = null): bool
     {
-        return in_array($this->getConfig()['mode'], ['subdomain_cpanel', 'subdomain_wildcard'], true);
+        return in_array($this->getConfig($requestHost)['mode'], ['subdomain_cpanel', 'subdomain_wildcard'], true);
     }
 
     public function getRootDomain(?string $requestHost = null): string
@@ -240,7 +250,7 @@ class SubdomainProvisioner
             return 'https://' . $this->normalizeDomain($project->custom_domain);
         }
 
-        if ($this->isRealSubdomainEnabled()) {
+        if ($this->isRealSubdomainEnabled($requestHost)) {
             $root = $this->getRootDomain($requestHost);
             $scheme = in_array($root, ['localhost', '127.0.0.1'], true) ? 'http' : 'https';
             return "{$scheme}://{$project->subdomain}.{$root}";
@@ -255,7 +265,7 @@ class SubdomainProvisioner
             return $this->normalizeDomain($project->custom_domain);
         }
 
-        if ($this->isRealSubdomainEnabled()) {
+        if ($this->isRealSubdomainEnabled($requestHost)) {
             return $project->subdomain . '.' . $this->getRootDomain($requestHost);
         }
 

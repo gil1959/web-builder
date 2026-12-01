@@ -107,9 +107,9 @@ export default function Builder({
 
     // Dynamic Preview URL dan Display Domain (Aman HTTPS di cPanel via /live/{subdomain})
     const previewUrl = initialPreviewUrl || `/workspaces/${project.subdomain}`;
-    const fullLiveUrl = initialLiveUrl || `/live/${project.subdomain}`;
-    const displayDomain = initialDisplayDomain || (wildcardEnabled
-        ? `${project.subdomain}.${baseDomain || 'vibecoder.id'}`
+    const fullLiveUrl = initialLiveUrl || (wildcardEnabled && baseDomain ? `https://${project.subdomain}.${baseDomain}` : `/live/${project.subdomain}`);
+    const displayDomain = initialDisplayDomain || (wildcardEnabled && baseDomain
+        ? `${project.subdomain}.${baseDomain}`
         : `${baseDomain ? baseDomain + '/' : ''}live/${project.subdomain}`);
 
     const getCsrfToken = () => {
@@ -1316,12 +1316,12 @@ export default function Builder({
                                                 <tr>
                                                     <td className="p-2 font-bold text-purple-600">CNAME</td>
                                                     <td className="p-2 font-bold">{customDomainInput ? (customDomainInput.split('.')[0] === 'www' ? 'www' : customDomainInput.split('.')[0]) : 'app'}</td>
-                                                    <td className="p-2 text-slate-900 font-bold">{project.subdomain}.vibecoder.id</td>
+                                                    <td className="p-2 text-slate-900 font-bold">{project.subdomain}.{baseDomain || 'domainanda.com'}</td>
                                                     <td className="p-2 text-slate-500">Auto (3600)</td>
                                                     <td className="p-2 text-right">
                                                         <button
                                                             type="button"
-                                                            onClick={() => copyToClipboard(`${project.subdomain}.vibecoder.id`, 'cname_target')}
+                                                            onClick={() => copyToClipboard(`${project.subdomain}.${baseDomain || 'domainanda.com'}`, 'cname_target')}
                                                             className="p-1 px-2 rounded bg-slate-100 hover:bg-blue-50 hover:text-honk-blue transition text-[10px] font-sans font-semibold inline-flex items-center space-x-1"
                                                         >
                                                             {copiedField === 'cname_target' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}

@@ -2882,4 +2882,48 @@ PHP;
             app(\App\Services\SiteSettingService::class)->clearCache();
         }
     }
+
+    public function test_production_host_enables_real_subdomain_automatically_on_create_and_dashboard(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro']);
+        $origAppUrl = config('app.url');
+        $origBase = config('ai_agent.base_domain');
+        $origWildcard = config('ai_agent.wildcard_subdomain_enabled');
+
+        try {
+            \App\Models\SiteSetting::where('group', 'hosting_subdomain')->delete();
+            app(\App\Services\SiteSettingService::class)->clearCache();
+
+            config([
+                'app.url' => 'https://app.sividev.com',
+                'ai_agent.base_domain' => 'vibecoder.my.id',
+                'ai_agent.wildcard_subdomain_enabled' => null,
+            ]);
+
+            $resCreate = $this->actingAs($user)->get('https://app.sividev.com/projects/create');
+            $resCreate->assertStatus(200);
+            $resCreate->assertInertia(fn (\Inertia\Testing\AssertableInertia $page) => $page
+                ->component('Dashboard/CreateProject')
+                ->where('wildcardEnabled', true)
+                ->where('baseDomain', 'app.sividev.com')
+            );
+
+            $provisioner = app(\App\Services\Hosting\SubdomainProvisioner::class);
+            $sampleProject = new Project(['subdomain' => 'gudangkos']);
+            $this->assertEquals('https://gudangkos.app.sividev.com', $provisioner->getProjectLiveUrl($sampleProject, 'app.sividev.com'));
+
+            // Saat benar-benar berjalan di lingkungan localhost murni, tetap aman memakai /live/{subdomain}
+            config(['app.url' => 'http://localhost']);
+            $this->assertStringContainsString('/live/gudangkos', $provisioner->getProjectLiveUrl($sampleProject, 'localhost'));
+        } finally {
+            config([
+                'app.url' => $origAppUrl,
+                'ai_agent.base_domain' => $origBase,
+                'ai_agent.wildcard_subdomain_enabled' => $origWildcard,
+            ]);
+            \App\Models\SiteSetting::where('group', 'hosting_subdomain')->delete();
+            app(\App\Services\SiteSettingService::class)->clearCache();
+        }
+    }
 }

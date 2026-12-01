@@ -35,7 +35,7 @@ class ProjectController extends Controller
             'maxProjects' => $maxProjects,
             'canCreate' => $canCreate,
             'baseDomain' => $provisioner->getRootDomain($requestHost),
-            'wildcardEnabled' => $provisioner->isRealSubdomainEnabled(),
+            'wildcardEnabled' => $provisioner->isRealSubdomainEnabled($requestHost),
         ]);
     }
 
@@ -60,7 +60,7 @@ class ProjectController extends Controller
             'templates' => $templates,
             'baseDomain' => $provisioner->getRootDomain($requestHost),
             'userCredits' => $user->ai_credits,
-            'wildcardEnabled' => $provisioner->isRealSubdomainEnabled(),
+            'wildcardEnabled' => $provisioner->isRealSubdomainEnabled($requestHost),
         ]);
     }
 
