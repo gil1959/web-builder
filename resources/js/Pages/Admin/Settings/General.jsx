@@ -54,6 +54,7 @@ export default function General({
     indexingOAuth = {},
     smtpConfig: initSmtp = {},
     googleAuth: initGoogle = {},
+    hostingSubdomain: initSubdomain = {},
 }) {
     const [activeTab, setActiveTab] = useState(
         TABS.some((t) => t.key === initialTab) ? initialTab : 'identity'
@@ -144,6 +145,20 @@ export default function General({
         redirect_uri: initGoogle.redirect_uri || '',
     });
     const [savingGoogle, setSavingGoogle] = useState(false);
+
+    const [subdomainCfg, setSubdomainCfg] = useState({
+        mode: initSubdomain.mode || 'path_live',
+        root_domain: initSubdomain.root_domain || '',
+        cpanel_host: initSubdomain.cpanel_host || '',
+        cpanel_port: initSubdomain.cpanel_port || 2083,
+        cpanel_username: initSubdomain.cpanel_username || '',
+        cpanel_api_token: initSubdomain.cpanel_api_token || '',
+        cpanel_document_root: initSubdomain.cpanel_document_root || 'public_html',
+    });
+    const [savingSubdomain, setSavingSubdomain] = useState(false);
+    const [testingCpanel, setTestingCpanel] = useState(false);
+    const [syncingSubdomains, setSyncingSubdomains] = useState(false);
+    const [cpanelTestResult, setCpanelTestResult] = useState(null);
 
     const showNotice = (type, text) => {
         setAlert({ type, text });
@@ -466,6 +481,54 @@ export default function General({
             showNotice('error', err.response?.data?.message || 'Gagal menyimpan pengaturan Google Login.');
         } finally {
             setSavingGoogle(false);
+        }
+    };
+
+    const handleSaveSubdomain = async (e) => {
+        e.preventDefault();
+        setSavingSubdomain(true);
+        setAlert(null);
+        try {
+            const res = await axios.post('/admin/settings/general/subdomain', subdomainCfg);
+            if (res.data?.hostingSubdomain) {
+                setSubdomainCfg(res.data.hostingSubdomain);
+            }
+            showNotice('success', res.data.message);
+        } catch (err) {
+            showNotice('error', err.response?.data?.message || 'Gagal menyimpan konfigurasi subdomain real.');
+        } finally {
+            setSavingSubdomain(false);
+        }
+    };
+
+    const handleTestCpanel = async () => {
+        setTestingCpanel(true);
+        setCpanelTestResult(null);
+        try {
+            const res = await axios.post('/admin/settings/general/subdomain-test-cpanel', {
+                cpanel_host: subdomainCfg.cpanel_host,
+                cpanel_port: subdomainCfg.cpanel_port,
+                cpanel_username: subdomainCfg.cpanel_username,
+                cpanel_api_token: subdomainCfg.cpanel_api_token,
+            });
+            setCpanelTestResult({ type: 'success', text: res.data.message, domains: res.data.domains || [] });
+        } catch (err) {
+            setCpanelTestResult({ type: 'error', text: err.response?.data?.message || 'Gagal terhubung ke cPanel UAPI.' });
+        } finally {
+            setTestingCpanel(false);
+        }
+    };
+
+    const handleSyncSubdomains = async () => {
+        setSyncingSubdomains(true);
+        setAlert(null);
+        try {
+            const res = await axios.post('/admin/settings/general/subdomain-sync-all');
+            showNotice('success', res.data.message);
+        } catch (err) {
+            showNotice('error', err.response?.data?.message || 'Gagal menyinkronkan proyek ke cPanel.');
+        } finally {
+            setSyncingSubdomains(false);
         }
     };
 
@@ -1502,9 +1565,201 @@ export default function General({
                     />
                 )}
 
-                {/* TAB 7: INTEGRASI (SMTP Email + Login via Google OAuth) */}
+                {/* TAB 7: INTEGRASI (Subdomain Real cPanel + SMTP Email + Login via Google OAuth) */}
                 {activeTab === 'integrasi' && (
                     <div className="space-y-6 text-xs">
+                        {/* Integrasi 0: Subdomain Real Proyek & cPanel AutoSSL */}
+                        <form
+                            onSubmit={handleSaveSubdomain}
+                            className="bg-white border border-slate-200/90 rounded-[16px] p-6 shadow-soft space-y-5"
+                        >
+                            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-slate-100 pb-4">
+                                <div className="flex items-center space-x-3">
+                                    <div className="w-10 h-10 rounded-button bg-blue-50 text-honk-blue flex items-center justify-center">
+                                        <Globe className="w-5 h-5" />
+                                    </div>
+                                    <div>
+                                        <h2 className="text-base font-bold text-slate-900">Subdomain Real Proyek &amp; Integrasi cPanel (AutoSSL)</h2>
+                                        <p className="text-xs text-slate-500 mt-0.5">
+                                            Aktifkan alamat subdomain produksi asli seperti <span className="font-mono font-bold text-slate-700">namaprojek.{subdomainCfg.root_domain || 'domainanda.com'}</span> yang aman HTTPS tanpa error sertifikat di cPanel.
+                                        </p>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                <div>
+                                    <label className="block font-semibold uppercase tracking-wider text-slate-700 mb-1.5">
+                                        Mode Alamat Live Proyek
+                                    </label>
+                                    <select
+                                        value={subdomainCfg.mode}
+                                        onChange={(e) => setSubdomainCfg({ ...subdomainCfg, mode: e.target.value })}
+                                        className="w-full p-2.5 bg-slate-50 border border-slate-300 rounded-button text-slate-900 font-semibold"
+                                    >
+                                        <option value="subdomain_cpanel">Subdomain Real Otomatis cPanel + AutoSSL (Direkomendasikan di cPanel)</option>
+                                        <option value="subdomain_wildcard">Subdomain Real Wildcard DNS (* + Cloudflare / Wildcard SSL)</option>
+                                        <option value="path_live">Jalur Path Aman HTTPS (/live/namaprojek)</option>
+                                    </select>
+                                </div>
+
+                                <div>
+                                    <label className="block font-semibold uppercase tracking-wider text-slate-700 mb-1.5">
+                                        Domain Induk Subdomain
+                                    </label>
+                                    <input
+                                        type="text"
+                                        value={subdomainCfg.root_domain}
+                                        onChange={(e) => setSubdomainCfg({ ...subdomainCfg, root_domain: e.target.value })}
+                                        placeholder="sividev.com atau app.sividev.com"
+                                        required
+                                        className="w-full p-2.5 bg-slate-50 border border-slate-300 rounded-button font-mono text-slate-900"
+                                    />
+                                    <p className="text-[11px] text-slate-500 mt-1">
+                                        Contoh hasil URL proyek: <span className="font-mono font-bold text-honk-blue">https://kos.{subdomainCfg.root_domain || 'sividev.com'}</span>
+                                    </p>
+                                </div>
+                            </div>
+
+                            {subdomainCfg.mode === 'subdomain_cpanel' && (
+                                <div className="p-4 rounded-[12px] bg-slate-50 border border-slate-200 space-y-4">
+                                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                                        <div>
+                                            <h3 className="font-bold text-slate-900 text-xs">Kredensial cPanel UAPI (Otomatis Buat Subdomain &amp; Picu AutoSSL)</h3>
+                                            <p className="text-[11px] text-slate-500">
+                                                Buat token di cPanel -&gt; Manage API Tokens, lalu isi detail di bawah agar setiap proyek baru otomatis terdaftar dan mendapat HTTPS resmi cPanel.
+                                            </p>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            onClick={handleTestCpanel}
+                                            disabled={testingCpanel}
+                                            className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-button bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 font-bold text-[11px] transition shrink-0 disabled:opacity-50"
+                                        >
+                                            {testingCpanel ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5 text-honk-blue" />}
+                                            <span>{testingCpanel ? 'Menguji...' : 'Uji Koneksi cPanel'}</span>
+                                        </button>
+                                    </div>
+
+                                    {cpanelTestResult && (
+                                        <div
+                                            className={`p-3 rounded-button border text-[11px] font-semibold ${
+                                                cpanelTestResult.type === 'success'
+                                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                                    : 'bg-rose-50 border-rose-200 text-rose-800'
+                                            }`}
+                                        >
+                                            <div>{cpanelTestResult.text}</div>
+                                            {cpanelTestResult.domains && cpanelTestResult.domains.length > 0 && (
+                                                <div className="mt-1 font-mono text-[10px] text-emerald-700">
+                                                    Domain terdeteksi: {cpanelTestResult.domains.slice(0, 8).join(', ')}
+                                                </div>
+                                            )}
+                                        </div>
+                                    )}
+
+                                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                                        <div className="sm:col-span-2">
+                                            <label className="block font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                                                Host cPanel / Server
+                                            </label>
+                                            <input
+                                                type="text"
+                                                value={subdomainCfg.cpanel_host}
+                                                onChange={(e) => setSubdomainCfg({ ...subdomainCfg, cpanel_host: e.target.value })}
+                                                placeholder="sividev.com atau cs76.koneksiaman.net"
+                                                className="w-full p-2.5 bg-white border border-slate-300 rounded-button font-mono text-slate-900"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="block font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                                                Port UAPI
+                                            </label>
+                                            <input
+                                                type="number"
+                                                value={subdomainCfg.cpanel_port}
+                                                onChange={(e) => setSubdomainCfg({ ...subdomainCfg, cpanel_port: parseInt(e.target.value, 10) || 2083 })}
+                                                className="w-full p-2.5 bg-white border border-slate-300 rounded-button font-mono text-slate-900"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="block font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                                                Document Root
+                                            </label>
+                                            <input
+                                                type="text"
+                                                value={subdomainCfg.cpanel_document_root}
+                                                onChange={(e) => setSubdomainCfg({ ...subdomainCfg, cpanel_document_root: e.target.value })}
+                                                placeholder="public_html"
+                                                className="w-full p-2.5 bg-white border border-slate-300 rounded-button font-mono text-slate-900"
+                                            />
+                                        </div>
+                                    </div>
+
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                        <div>
+                                            <label className="block font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                                                Username cPanel
+                                            </label>
+                                            <input
+                                                type="text"
+                                                value={subdomainCfg.cpanel_username}
+                                                onChange={(e) => setSubdomainCfg({ ...subdomainCfg, cpanel_username: e.target.value })}
+                                                placeholder="appsividev"
+                                                className="w-full p-2.5 bg-white border border-slate-300 rounded-button font-mono text-slate-900"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="block font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                                                cPanel API Token
+                                            </label>
+                                            <input
+                                                type="password"
+                                                value={subdomainCfg.cpanel_api_token}
+                                                onChange={(e) => setSubdomainCfg({ ...subdomainCfg, cpanel_api_token: e.target.value })}
+                                                placeholder="Tempel cPanel API Token di sini"
+                                                className="w-full p-2.5 bg-white border border-slate-300 rounded-button font-mono text-slate-900"
+                                            />
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
+
+                            {subdomainCfg.mode === 'subdomain_wildcard' && (
+                                <div className="p-4 rounded-[12px] bg-amber-50 border border-amber-200 text-[11px] text-amber-900 space-y-1">
+                                    <div className="font-bold">Catatan Mode Wildcard DNS:</div>
+                                    <p>
+                                        Pastikan Anda telah menambahkan record DNS <span className="font-mono font-bold">*</span> dan subdomain wildcard <span className="font-mono font-bold">*.{subdomainCfg.root_domain || 'domainanda.com'}</span> yang diarahkan ke <span className="font-mono font-bold">public_html</span> serta dilindungi SSL Wildcard (Cloudflare Full SSL atau Wildcard AutoSSL), agar subdomain tidak memunculkan peringatan SSL browser.
+                                    </p>
+                                </div>
+                            )}
+
+                            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
+                                {subdomainCfg.mode === 'subdomain_cpanel' ? (
+                                    <button
+                                        type="button"
+                                        onClick={handleSyncSubdomains}
+                                        disabled={syncingSubdomains}
+                                        className="inline-flex items-center space-x-2 px-4 py-2.5 rounded-button bg-emerald-600 hover:bg-emerald-700 text-white font-bold uppercase tracking-wider shadow-soft transition disabled:opacity-50"
+                                    >
+                                        {syncingSubdomains ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+                                        <span>{syncingSubdomains ? 'Menyinkronkan...' : 'Sinkronkan Semua Proyek ke cPanel'}</span>
+                                    </button>
+                                ) : (
+                                    <div />
+                                )}
+
+                                <button
+                                    type="submit"
+                                    disabled={savingSubdomain}
+                                    className="inline-flex items-center space-x-2 px-5 py-2.5 rounded-button bg-honk-blue hover:bg-blue-600 text-white font-bold uppercase tracking-wider shadow-soft transition disabled:opacity-50"
+                                >
+                                    <Save className="w-4 h-4" />
+                                    <span>{savingSubdomain ? 'Menyimpan...' : 'Simpan Pengaturan Subdomain'}</span>
+                                </button>
+                            </div>
+                        </form>
+
                         {/* Integrasi 1: Login & Registrasi via Google */}
                         <form
                             onSubmit={handleSaveGoogleAuth}

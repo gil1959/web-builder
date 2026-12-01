@@ -2707,4 +2707,179 @@ PHP;
             $project->delete();
         }
     }
+
+    public function test_real_subdomain_serves_root_php_api_post_and_admin_pages_globally(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $admin = User::where('role', 'admin')->first();
+        $subdomain = 'kossub' . substr(uniqid(), -5);
+
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Gudang Kos Subdomain',
+            'subdomain' => $subdomain,
+            'storage_path' => 'storage/workspaces/' . $subdomain,
+            'tech_stack' => 'laravel',
+            'status' => 'active',
+        ]);
+
+        try {
+            $pubDir = $project->absolute_storage_path . '/public';
+            \Illuminate\Support\Facades\File::ensureDirectoryExists($pubDir);
+            \Illuminate\Support\Facades\File::put($pubDir . '/index.php', "<!doctype html><html><body><header><nav><a href=\"/workspaces/{$subdomain}/admin.php\">Admin</a></nav></header><main><h1>Website Kos {$subdomain}</h1><img src=\"/workspaces/{$subdomain}/uploads/foto.jpg\"></main><footer>Footer</footer></body></html>");
+            \Illuminate\Support\Facades\File::put($pubDir . '/api.php', "<?php\necho json_encode(['ok' => true, 'sub' => '{$subdomain}', 'method' => \$_SERVER['REQUEST_METHOD']]);\n");
+            \Illuminate\Support\Facades\File::put($pubDir . '/admin.php', '<!doctype html><html><body><h1>Panel Pengelola Kos Lokal</h1></body></html>');
+
+            $this->actingAs($admin)->postJson('/admin/settings/general/subdomain', [
+                'mode' => 'subdomain_wildcard',
+                'root_domain' => 'sividev.com',
+            ])->assertStatus(200);
+
+            $rootRes = $this->get("https://{$subdomain}.sividev.com/");
+            $rootRes->assertStatus(200);
+            $rootRes->assertSee("Website Kos {$subdomain}");
+            $rootRes->assertSee('src="/uploads/foto.jpg"', false);
+            $rootRes->assertSee('href="/admin.php"', false);
+
+            // Rute /admin.php pada subdomain proyek melayani panel admin proyek, bukan panel platform utama
+            $adminRes = $this->get("https://{$subdomain}.sividev.com/admin.php");
+            $adminRes->assertStatus(200);
+            $adminRes->assertSee('Panel Pengelola Kos Lokal');
+
+            // POST ke /api.php langsung dari subdomain bebas dari 404 maupun CSRF 419
+            $apiRes = $this->post("https://{$subdomain}.sividev.com/api.php", ['booking' => 'kamar-a']);
+            $apiRes->assertStatus(200);
+            $apiRes->assertExactJson(['ok' => true, 'sub' => $subdomain, 'method' => 'POST']);
+
+            // Host platform utama tetap melayani halaman login aplikasi induk
+            auth()->logout();
+            $platformRes = $this->get('https://app.sividev.com/login');
+            $platformRes->assertStatus(200);
+        } finally {
+            \App\Models\SiteSetting::where('group', 'hosting_subdomain')->delete();
+            app(\App\Services\SiteSettingService::class)->clearCache();
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+        }
+    }
+
+    public function test_cpanel_uapi_provisions_and_deletes_subdomain_and_triggers_autossl(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+        $user = User::where('role', 'user')->first();
+        $subdomain = 'tkos' . substr(uniqid(), -5);
+
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Gudang Kos cPanel',
+            'subdomain' => $subdomain,
+            'storage_path' => 'storage/workspaces/' . $subdomain,
+            'tech_stack' => 'laravel',
+            'status' => 'active',
+        ]);
+
+        $capturedUrls = [];
+        \Illuminate\Support\Facades\Http::fake(function (\Illuminate\Http\Client\Request $request) use (&$capturedUrls) {
+            $capturedUrls[] = $request->url();
+
+            if (str_contains($request->url(), '/execute/DomainInfo/list_domains')) {
+                return \Illuminate\Support\Facades\Http::response([
+                    'status' => 1,
+                    'data' => [
+                        'main_domain' => 'sividev.com',
+                        'sub_domains' => ['app.sividev.com'],
+                    ],
+                ], 200);
+            }
+
+            if (str_contains($request->url(), '/execute/SubDomain/addsubdomain')) {
+                return \Illuminate\Support\Facades\Http::response(['status' => 1, 'data' => []], 200);
+            }
+
+            if (str_contains($request->url(), '/execute/SSL/start_autossl_check_for_one_user')) {
+                return \Illuminate\Support\Facades\Http::response(['status' => 1, 'data' => []], 200);
+            }
+
+            if (str_contains($request->url(), '/execute/SubDomain/delsubdomain')) {
+                return \Illuminate\Support\Facades\Http::response(['status' => 1, 'data' => []], 200);
+            }
+
+            return \Illuminate\Support\Facades\Http::response([], 404);
+        });
+
+        try {
+            $this->actingAs($admin)->postJson('/admin/settings/general/subdomain', [
+                'mode' => 'subdomain_cpanel',
+                'root_domain' => 'sividev.com',
+                'cpanel_host' => 'sividev.com',
+                'cpanel_port' => 2083,
+                'cpanel_username' => 'appsividev',
+                'cpanel_api_token' => 'CPANEL-TOKEN-RAHASIA',
+                'cpanel_document_root' => 'public_html',
+            ])->assertStatus(200);
+
+            $testRes = $this->actingAs($admin)->postJson('/admin/settings/general/subdomain-test-cpanel', [
+                'cpanel_host' => 'sividev.com',
+                'cpanel_port' => 2083,
+                'cpanel_username' => 'appsividev',
+                'cpanel_api_token' => '••••••••',
+            ]);
+            $testRes->assertStatus(200);
+            $testRes->assertJsonPath('status', 'success');
+
+            $provisioner = app(\App\Services\Hosting\SubdomainProvisioner::class);
+            $provRes = $provisioner->provisionSubdomain($project);
+            $this->assertEquals('success', $provRes['status']);
+            $this->assertEquals("https://{$subdomain}.sividev.com", $provisioner->getProjectLiveUrl($project));
+            $this->assertEquals("{$subdomain}.sividev.com", $provisioner->getProjectDisplayDomain($project));
+
+            $delRes = $provisioner->deleteSubdomain($project);
+            $this->assertEquals('success', $delRes['status']);
+
+            $joinedUrls = implode("\n", $capturedUrls);
+            $this->assertStringContainsString('/execute/DomainInfo/list_domains', $joinedUrls);
+            $this->assertStringContainsString('/execute/SubDomain/addsubdomain', $joinedUrls);
+            $this->assertStringContainsString("domain={$subdomain}", $joinedUrls);
+            $this->assertStringContainsString('rootdomain=sividev.com', $joinedUrls);
+            $this->assertStringContainsString('/execute/SSL/start_autossl_check_for_one_user', $joinedUrls);
+            $this->assertStringContainsString('/execute/SubDomain/delsubdomain', $joinedUrls);
+        } finally {
+            \App\Models\SiteSetting::where('group', 'hosting_subdomain')->delete();
+            app(\App\Services\SiteSettingService::class)->clearCache();
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+        }
+    }
+
+    public function test_subdomain_config_never_uses_placeholder_vibecoder_domain_on_production_host(): void
+    {
+        $origAppUrl = config('app.url');
+        $origBase = config('ai_agent.base_domain');
+
+        try {
+            \App\Models\SiteSetting::where('group', 'hosting_subdomain')->delete();
+            app(\App\Services\SiteSettingService::class)->clearCache();
+
+            config([
+                'app.url' => 'https://app.sividev.com',
+                'ai_agent.base_domain' => 'vibecoder.my.id',
+            ]);
+            $provisioner = app(\App\Services\Hosting\SubdomainProvisioner::class);
+
+            $root = $provisioner->getRootDomain('app.sividev.com');
+            $this->assertEquals('app.sividev.com', $root);
+            $this->assertStringNotContainsString('vibecoder', $root);
+            $this->assertTrue($provisioner->isMainPlatformHost('app.sividev.com'));
+            $this->assertTrue($provisioner->isMainPlatformHost('sividev.com'));
+            $this->assertFalse($provisioner->isMainPlatformHost('kos.sividev.com'));
+            $this->assertFalse($provisioner->isMainPlatformHost('kos.app.sividev.com'));
+        } finally {
+            config([
+                'app.url' => $origAppUrl,
+                'ai_agent.base_domain' => $origBase,
+            ]);
+            \App\Models\SiteSetting::where('group', 'hosting_subdomain')->delete();
+            app(\App\Services\SiteSettingService::class)->clearCache();
+        }
+    }
 }

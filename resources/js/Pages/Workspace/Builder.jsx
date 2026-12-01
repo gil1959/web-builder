@@ -41,6 +41,7 @@ export default function Builder({
     baseDomain = '',
     previewUrl: initialPreviewUrl = '',
     liveUrl: initialLiveUrl = '',
+    displayDomain: initialDisplayDomain = '',
     wildcardEnabled = false,
 }) {
     const { auth } = usePage().props;
@@ -107,9 +108,9 @@ export default function Builder({
     // Dynamic Preview URL dan Display Domain (Aman HTTPS di cPanel via /live/{subdomain})
     const previewUrl = initialPreviewUrl || `/workspaces/${project.subdomain}`;
     const fullLiveUrl = initialLiveUrl || `/live/${project.subdomain}`;
-    const displayDomain = wildcardEnabled
+    const displayDomain = initialDisplayDomain || (wildcardEnabled
         ? `${project.subdomain}.${baseDomain || 'vibecoder.id'}`
-        : `${baseDomain ? baseDomain + '/' : ''}live/${project.subdomain}`;
+        : `${baseDomain ? baseDomain + '/' : ''}live/${project.subdomain}`);
 
     const getCsrfToken = () => {
         return document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';

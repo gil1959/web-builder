@@ -271,6 +271,9 @@ Route::middleware(['auth', 'admin'])->prefix('admin')->name('admin.')->group(fun
     Route::post('/settings/general/smtp', [SettingsController::class, 'updateSmtp'])->name('settings.smtp');
     Route::post('/settings/general/smtp-test', [SettingsController::class, 'testSmtp'])->name('settings.smtp_test');
     Route::post('/settings/general/google-auth', [SettingsController::class, 'updateGoogleAuth'])->name('settings.google_auth');
+    Route::post('/settings/general/subdomain', [SettingsController::class, 'updateSubdomainConfig'])->name('settings.subdomain');
+    Route::post('/settings/general/subdomain-test-cpanel', [SettingsController::class, 'testCpanelSubdomainConnection'])->name('settings.subdomain_test_cpanel');
+    Route::post('/settings/general/subdomain-sync-all', [SettingsController::class, 'syncAllSubdomainsToCpanel'])->name('settings.subdomain_sync_all');
 
     Route::get('/settings/pages', [PageSectionController::class, 'index'])->name('settings.pages');
     Route::post('/settings/pages/{pageKey}/config', [PageSectionController::class, 'updatePageConfig'])->name('settings.pages.config');

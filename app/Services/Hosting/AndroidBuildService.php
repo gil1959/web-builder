@@ -15,9 +15,7 @@ class AndroidBuildService
             throw new Exception("Fitur Kompilasi Berkas APK dan AAB eksklusif untuk pelanggan Paket Profesional.");
         }
 
-        $liveUrl = config('ai_agent.wildcard_subdomain_enabled')
-            ? "https://{$project->subdomain}." . config('ai_agent.base_domain')
-            : url("/live/{$project->subdomain}");
+        $liveUrl = app(SubdomainProvisioner::class)->getProjectLiveUrl($project);
 
         $logs = [
             '[Inisialisasi] Memulai pipeline kompilasi Capacitor Android Engine...',

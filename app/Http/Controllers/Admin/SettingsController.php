@@ -111,6 +111,7 @@ class SettingsController extends Controller
             'indexingOAuth' => $submitter->getOAuthMetadata(),
             'smtpConfig' => $smtp,
             'googleAuth' => $googleAuth,
+            'hostingSubdomain' => app(\App\Services\Hosting\SubdomainProvisioner::class)->getPublicConfig($request->getHost()),
         ]);
     }
 
@@ -601,6 +602,81 @@ class SettingsController extends Controller
                 ? 'Integrasi Login & Registrasi via Google berhasil diaktifkan.'
                 : 'Integrasi Login via Google dinonaktifkan.',
             'indexingOAuth' => $submitter->getOAuthMetadata(),
+        ]);
+    }
+
+    public function updateSubdomainConfig(Request $request, \App\Services\Hosting\SubdomainProvisioner $provisioner): JsonResponse
+    {
+        $validated = $request->validate([
+            'mode' => 'required|string|in:path_live,subdomain_wildcard,subdomain_cpanel',
+            'root_domain' => 'required|string|max:190',
+            'cpanel_host' => 'nullable|string|max:190',
+            'cpanel_port' => 'nullable|integer|min:1|max:65535',
+            'cpanel_username' => 'nullable|string|max:100',
+            'cpanel_api_token' => 'nullable|string|max:255',
+            'cpanel_document_root' => 'nullable|string|max:190',
+        ]);
+
+        if ($validated['mode'] === 'subdomain_cpanel') {
+            if (empty($validated['cpanel_host']) || empty($validated['cpanel_username'])) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Host cPanel dan Username cPanel wajib diisi untuk mengaktifkan mode Subdomain Otomatis cPanel (AutoSSL).',
+                ], 422);
+            }
+            $existing = $provisioner->getConfig($request->getHost());
+            $incomingToken = trim((string) ($validated['cpanel_api_token'] ?? ''));
+            if ($incomingToken === '' && empty($existing['cpanel_api_token'])) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'cPanel API Token wajib diisi untuk mode Subdomain Otomatis cPanel.',
+                ], 422);
+            }
+        }
+
+        $saved = $provisioner->saveConfig($validated);
+
+        return response()->json([
+            'status' => 'success',
+            'message' => match ($saved['mode']) {
+                'subdomain_cpanel' => "Mode Subdomain Real cPanel (*.{$saved['root_domain']}) dengan AutoSSL berhasil disimpan.",
+                'subdomain_wildcard' => "Mode Subdomain Wildcard Real (*.{$saved['root_domain']}) berhasil disimpan.",
+                default => 'Mode Jalur Aman HTTPS (/live/{subdomain}) berhasil disimpan.',
+            },
+            'hostingSubdomain' => $saved,
+        ]);
+    }
+
+    public function testCpanelSubdomainConnection(Request $request, \App\Services\Hosting\SubdomainProvisioner $provisioner): JsonResponse
+    {
+        $validated = $request->validate([
+            'cpanel_host' => 'nullable|string|max:190',
+            'cpanel_port' => 'nullable|integer|min:1|max:65535',
+            'cpanel_username' => 'nullable|string|max:100',
+            'cpanel_api_token' => 'nullable|string|max:255',
+        ]);
+
+        $res = $provisioner->testCpanelConnection($validated);
+
+        return response()->json($res, ($res['status'] ?? 'error') === 'success' ? 200 : 422);
+    }
+
+    public function syncAllSubdomainsToCpanel(\App\Services\Hosting\SubdomainProvisioner $provisioner): JsonResponse
+    {
+        $cfg = $provisioner->getConfig();
+        if ($cfg['mode'] !== 'subdomain_cpanel') {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Aktifkan dan simpan terlebih dahulu mode Subdomain Otomatis cPanel (AutoSSL) sebelum melakukan sinkronisasi proyek.',
+            ], 422);
+        }
+
+        $summary = $provisioner->syncAllProjectsToCpanel();
+
+        return response()->json([
+            'status' => 'success',
+            'message' => "Sinkronisasi selesai: {$summary['synced']} proyek aktif di cPanel (gagal: {$summary['failed']}). AutoSSL telah dipicu.",
+            'summary' => $summary,
         ]);
     }
 }

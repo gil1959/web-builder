@@ -38,7 +38,7 @@ class CustomDomainManager
         }
 
         $serverIp = config('ai_agent.server_public_ip') ?: ($_SERVER['SERVER_ADDR'] ?? '127.0.0.1');
-        $baseDomain = config('ai_agent.base_domain') ?: 'vibecoder.id';
+        $baseDomain = app(SubdomainProvisioner::class)->getRootDomain();
 
         // Cek DNS record A dan CNAME
         $aRecords = @dns_get_record($domain, DNS_A) ?: [];

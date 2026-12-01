@@ -18,21 +18,24 @@ class ProjectController extends Controller
     public function index(Request $request): Response
     {
         $user = $request->user();
-        $projects = $user->projects()->latest()->get();
+        $provisioner = app(\App\Services\Hosting\SubdomainProvisioner::class);
+        $requestHost = $request->getHost();
+
+        $projects = $user->projects()->latest()->get()->map(function (Project $p) use ($provisioner, $requestHost) {
+            $p->setAttribute('live_url', $provisioner->getProjectLiveUrl($p, $requestHost));
+            $p->setAttribute('display_domain', $provisioner->getProjectDisplayDomain($p, $requestHost));
+            return $p;
+        });
+
         $maxProjects = $user->max_projects;
         $canCreate = $projects->count() < $maxProjects;
-
-        $host = request()->getHost();
-        $port = request()->getPort();
-        $hasPort = $port && !in_array($port, [80, 443]);
-        $baseDomain = $host . ($hasPort ? ":{$port}" : '');
 
         return Inertia::render('Dashboard/Index', [
             'projects' => $projects,
             'maxProjects' => $maxProjects,
             'canCreate' => $canCreate,
-            'baseDomain' => $baseDomain,
-            'wildcardEnabled' => (bool) config('ai_agent.wildcard_subdomain_enabled', false),
+            'baseDomain' => $provisioner->getRootDomain($requestHost),
+            'wildcardEnabled' => $provisioner->isRealSubdomainEnabled(),
         ]);
     }
 
@@ -50,16 +53,14 @@ class ProjectController extends Controller
             ->latest()
             ->get();
 
-        $host = request()->getHost();
-        $port = request()->getPort();
-        $hasPort = $port && !in_array($port, [80, 443]);
-        $baseDomain = $host . ($hasPort ? ":{$port}" : '');
+        $provisioner = app(\App\Services\Hosting\SubdomainProvisioner::class);
+        $requestHost = $request->getHost();
 
         return Inertia::render('Dashboard/CreateProject', [
             'templates' => $templates,
-            'baseDomain' => $baseDomain,
+            'baseDomain' => $provisioner->getRootDomain($requestHost),
             'userCredits' => $user->ai_credits,
-            'wildcardEnabled' => (bool) config('ai_agent.wildcard_subdomain_enabled', false),
+            'wildcardEnabled' => $provisioner->isRealSubdomainEnabled(),
         ]);
     }
 
@@ -130,8 +131,11 @@ class ProjectController extends Controller
             ? Str::slug($validated['subdomain'])
             : Str::slug($validated['name']) . rand(100, 999);
 
-        // Pastikan subdomain unik
-        while (Project::where('subdomain', $subdomain)->exists()) {
+        // Pastikan subdomain unik dan tidak memakai nama tercadang sistem
+        while (
+            Project::where('subdomain', $subdomain)->exists()
+            || in_array($subdomain, \App\Services\Hosting\SubdomainProvisioner::RESERVED_SUBDOMAINS, true)
+        ) {
             $subdomain = Str::slug($validated['name']) . rand(100, 999);
         }
 
@@ -230,11 +234,26 @@ class ProjectController extends Controller
             return back()->withInput()->with('error', $userMessage);
         }
 
+        $subdomainProvision = ['status' => 'skipped'];
+        try {
+            $subdomainProvision = app(\App\Services\Hosting\SubdomainProvisioner::class)->provisionSubdomain($project);
+        } catch (\Throwable $subErr) {
+            \Illuminate\Support\Facades\Log::warning('Provisioning subdomain cPanel gagal (non-blocking).', [
+                'project_id' => $project->id,
+                'subdomain' => $project->subdomain,
+                'error' => $subErr->getMessage(),
+            ]);
+        }
+
+        $liveUrl = app(\App\Services\Hosting\SubdomainProvisioner::class)->getProjectLiveUrl($project, $request->getHost());
+
         if ($request->wantsJson()) {
             return response()->json([
                 'status' => 'success',
                 'message' => "Proyek {$project->name} dengan stack " . strtoupper($project->tech_stack) . " berhasil direkayasa.",
                 'project' => $project,
+                'live_url' => $liveUrl,
+                'subdomain_provision' => $subdomainProvision,
                 'redirect_url' => route('workspace.show', $project->subdomain),
                 'generation_details' => $genResult,
             ]);
@@ -250,6 +269,15 @@ class ProjectController extends Controller
         }
 
         $name = $project->name;
+
+        try {
+            app(\App\Services\Hosting\SubdomainProvisioner::class)->deleteSubdomain($project);
+        } catch (\Throwable $subErr) {
+            \Illuminate\Support\Facades\Log::warning('Penghapusan subdomain cPanel gagal (non-blocking).', [
+                'project_id' => $project->id,
+                'error' => $subErr->getMessage(),
+            ]);
+        }
 
         // Hapus direktori fisik workspace di penyimpanan disk
         if (File::exists($project->absolute_storage_path)) {

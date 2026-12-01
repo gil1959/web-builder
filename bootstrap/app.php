@@ -19,10 +19,9 @@ return Application::configure(basePath: dirname(__DIR__))
             return route('dashboard');
         });
 
+        $middleware->prepend(\App\Http\Middleware\ServeCustomDomainOrSubdomain::class);
+
         $middleware->web(
-            prepend: [
-                \App\Http\Middleware\ServeCustomDomainOrSubdomain::class,
-            ],
             append: [
                 \App\Http\Middleware\TrackVisitorMiddleware::class,
                 \App\Http\Middleware\HandleInertiaRequests::class,
