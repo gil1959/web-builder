@@ -321,6 +321,16 @@ class SubdomainProvisioner
             }
 
             $json = $response->json();
+            if (!is_array($json)) {
+                $bodySample = strtolower(substr($response->body(), 0, 500));
+                $isCloudflareOrHtml = str_contains($bodySample, '<html') || str_contains($bodySample, 'cloudflare') || str_contains($bodySample, 'verified');
+                return [
+                    'status' => 'error',
+                    'message' => $isCloudflareOrHtml
+                        ? 'Server cPanel mengembalikan halaman HTML/verifikasi (kemungkinan terhalang Cloudflare Proxy atau Imunify360). Gunakan hostname asli server hosting (contoh: cs76-14.koneksiaman.net) atau IP asli server cPanel pada kolom Host cPanel.'
+                        : 'Respons server cPanel tidak berupa JSON valid. Periksa Host cPanel dan port 2083.',
+                ];
+            }
             if ((int) ($json['status'] ?? 0) !== 1) {
                 $errs = implode('; ', (array) ($json['errors'] ?? ['Autentikasi cPanel ditolak.']));
                 return [

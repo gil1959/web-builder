@@ -113,6 +113,8 @@ Route::middleware(['auth', 'verified'])->group(function () {
     Route::get('/dashboard', [ProjectController::class, 'index'])->name('dashboard');
     Route::get('/projects/create', [ProjectController::class, 'create'])->name('projects.create');
     Route::post('/projects', [ProjectController::class, 'store'])->name('projects.store');
+    Route::post('/projects/{project}/generate-step', [ProjectController::class, 'generateStep'])->name('projects.generate_step');
+    Route::delete('/projects/{project}/abort-build', [ProjectController::class, 'abortBuild'])->name('projects.abort_build');
     Route::delete('/projects/{project}', [ProjectController::class, 'destroy'])->name('projects.destroy');
 
     Route::get('/workspace/{project:subdomain}', [WorkspaceChatController::class, 'show'])

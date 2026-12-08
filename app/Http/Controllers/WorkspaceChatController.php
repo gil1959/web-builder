@@ -10,6 +10,7 @@ use Illuminate\Http\Request;
 use Inertia\Inertia;
 use Inertia\Response;
 use Illuminate\Http\JsonResponse;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 use Illuminate\Support\Facades\File;
 
 class WorkspaceChatController extends Controller
@@ -38,7 +39,7 @@ class WorkspaceChatController extends Controller
             $allFiles = \Illuminate\Support\Facades\File::allFiles($storagePath);
             foreach ($allFiles as $file) {
                 $relative = str_replace('\\', '/', substr($file->getPathname(), strlen($storagePath) + 1));
-                if (!str_starts_with($relative, 'android-scaffold')) {
+                if (!str_starts_with($relative, 'android-scaffold') && $relative !== '.generation_state.json') {
                     $initialFiles[] = [
                         'name' => $file->getFilename(),
                         'path' => $relative,
@@ -76,7 +77,7 @@ class WorkspaceChatController extends Controller
         MultiAiRouterService $aiRouter,
         WorkspaceToolExecutor $toolExecutor,
         \App\Services\Ai\ProjectContextService $contextService
-    ): JsonResponse {
+    ): JsonResponse|StreamedResponse {
         @set_time_limit(0);
         @ini_set('max_execution_time', '0');
         @ini_set('memory_limit', '512M');
@@ -189,387 +190,496 @@ class WorkspaceChatController extends Controller
         );
         $tools = config('ai_agent.tools_schema');
 
-        try {
-            $aiResponse = $aiRouter->chatWithFailover($history, $tools, $systemPrompt, $attachments);
-        } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::error('Workspace chat AI failed', [
-                'project_id' => $project->id,
-                'subdomain' => $project->subdomain,
-                'error' => $e->getMessage(),
-            ]);
-
-            // Hapus pesan user yang gagal agar tidak mengotori konteks riwayat saat user mencoba ulang
-            $userMessage->delete();
-
-            return response()->json([
-                'status' => 'error',
-                'message' => 'Layanan AI sedang sibuk atau mengalami gangguan sementara saat ini. Silakan coba kirim ulang beberapa saat lagi.',
-            ], 422);
-        }
-
-        $tokensUsed = $aiResponse['usage']['total_tokens'] ?? 1000;
-        $creditsDeducted = $tokensUsed;
-
-        // Potong kredit user
-        $user->decrement('ai_credits', $creditsDeducted);
-
-        // 4. Agentic Tool Execution Loop
-        $toolCalls = $aiResponse['message']['tool_calls'] ?? null;
-        $toolExecutionResults = [];
-        $allToolCalls = [];
-        $finalAiText = $aiResponse['message']['content'] ?? '';
-        $continuationError = null;
-
-        // Jika model pertama merespons kosong tanpa tool call maupun teks, otomatis coba model cadangan
-        if (empty($toolCalls) && trim((string) $finalAiText) === '') {
-            $retryExcluded = [];
-            if (!empty($aiResponse['provider_id']) && !empty($aiResponse['model_used'])) {
-                $retryExcluded[] = "{$aiResponse['provider_id']}:{$aiResponse['model_used']}";
-            } elseif (!empty($aiResponse['model_used'])) {
-                $retryExcluded[] = (string) $aiResponse['model_used'];
+        $executeChat = function (?callable $onHeartbeat = null, ?callable $onProgress = null) use (
+            $project,
+            $user,
+            $userMessage,
+            $validated,
+            $history,
+            $tools,
+            $systemPrompt,
+            $attachments,
+            $storagePath,
+            $primaryFile,
+            $aiRouter,
+            $toolExecutor
+        ): array {
+            if ($onProgress) {
+                $onProgress('AI sedang menganalisis instruksi dan konteks proyek...');
             }
 
             try {
-                $nudgeHistory = array_merge($history, [
-                    ['role' => 'user', 'content' => 'Respon sebelumnya kosong. Baca PRD.md serta PROJECT_CONTEXT.md lalu langsung panggil tool `write_file` atau `patch_file` untuk menerapkan perubahan lengkap ke workspace (tanpa emoji Unicode, wajib ikon SVG responsif), atau jawab pertanyaan pengguna secara jelas.'],
-                ]);
-                $retryResponse = empty($retryExcluded)
-                    ? $aiRouter->chatWithFailover($nudgeHistory, $tools, $systemPrompt, $attachments)
-                    : $aiRouter->chatWithFailover($nudgeHistory, $tools, $systemPrompt, $attachments, $retryExcluded);
-
-                $aiResponse = $retryResponse;
-                $tokensUsed += (int) ($retryResponse['usage']['total_tokens'] ?? 0);
-                $toolCalls = $retryResponse['message']['tool_calls'] ?? null;
-                $finalAiText = $retryResponse['message']['content'] ?? '';
-            } catch (\Throwable $retryEx) {
-                \Illuminate\Support\Facades\Log::warning('Workspace chat empty-response failover failed', [
-                    'project_id' => $project->id,
-                    'error' => $retryEx->getMessage(),
-                ]);
-            }
-        }
-
-        $maxRounds = 8; // Maksimal 8 putaran agentic untuk perubahan multi-berkas PRD
-        $round = 0;
-
-        while (!empty($toolCalls) && is_array($toolCalls) && $round < $maxRounds) {
-            $round++;
-            $pendingToolCallsThisRound = $toolCalls;
-            $toolResultsThisRound = [];
-
-            foreach ($toolCalls as $call) {
-                $funcName = $call['function']['name'] ?? '';
-                $rawArgs  = $call['function']['arguments'] ?? '{}';
-                $args     = is_string($rawArgs) ? (json_decode($rawArgs, true) ?? []) : $rawArgs;
-
-                if (in_array($funcName, ['write_file', 'patch_file'], true) && empty($args['relative_path']) && !empty($args['path'])) {
-                    $args['relative_path'] = $args['path'];
-                }
-
-                $execResult = $toolExecutor->executeToolCall($project, $funcName, $args);
-
-                if (in_array($funcName, ['write_file', 'patch_file'], true) && ($execResult['status'] ?? '') === 'success') {
-                    $writtenFile = $execResult['file'] ?? ($args['relative_path'] ?? '');
-                    $normWritten = ltrim(str_replace('\\', '/', $writtenFile), '/');
-                    $runner = app(\App\Services\Hosting\WorkspacePhpRunner::class);
-
-                    if (in_array($normWritten, ['public/index.php', 'public/index.html'], true)) {
-                        $inspection = $runner->inspectGeneratedPage($project, $normWritten);
-                        $chatIssues = [];
-                        if (!($inspection['ok'] ?? true)) {
-                            $chatIssues[] = $inspection['error'];
-                        } elseif ($inspection['main_content_chars'] < 45 && $inspection['section_count'] < 1) {
-                            $chatIssues[] = "Halaman {$normWritten} hanya memiliki navbar/footer tanpa isi konten <main>. WAJIB tulis seluruh seksi PRD ke dalam <main>.";
-                        }
-                        if ($inspection['has_emojis'] ?? false) {
-                            $chatIssues[] = "Ditemukan emoji Unicode di {$normWritten}. WAJIB ganti semua emoji dengan inline `<svg>` icon responsif.";
-                        }
-                        if (!empty($chatIssues)) {
-                            $execResult['php_validation_error'] = $chatIssues[0];
-                            $execResult['action_required'] = implode(' ', $chatIssues) . ' WAJIB segera perbaiki dengan write_file atau patch_file sebelum menjawab pengguna.';
-                        }
-                    } elseif ($normWritten !== '' && str_ends_with(strtolower($normWritten), '.php')) {
-                        $phpValidation = $runner->validatePhpFile($project, $normWritten);
-                        if (!($phpValidation['ok'] ?? true)) {
-                            $execResult['php_validation_error'] = $phpValidation['error'];
-                            $execResult['action_required'] = 'Berkas PHP gagal dijalankan. WAJIB segera perbaiki error ini dengan write_file atau patch_file sebelum menjawab pengguna.';
-                        }
-                    }
-                }
-
-                $entry = [
-                    'call_id' => $call['id'] ?? null,
-                    'tool'    => $funcName,
-                    'result'  => $execResult,
-                ];
-                $toolExecutionResults[] = $entry;
-                $toolResultsThisRound[] = $entry;
-
-                $cleanCall = $call;
-                unset($cleanCall['_gemini_part']);
-                $allToolCalls[] = $cleanCall;
-            }
-
-            // Kirim hasil eksekusi tools kembali ke AI agar AI memproses langkah selanjutnya
-            try {
-                $continuationResponse = $aiRouter->chatWithToolResults(
-                    array_merge(
-                        [['role' => 'system', 'content' => $systemPrompt]],
-                        $history
-                    ),
-                    $tools,
-                    $systemPrompt,
-                    $pendingToolCallsThisRound,
-                    $toolResultsThisRound,
-                    $attachments
-                );
-
-                $tokensUsed += $continuationResponse['usage']['total_tokens'] ?? 0;
-                $continuationContent = trim($continuationResponse['message']['content'] ?? '');
-                if (!empty($continuationContent)) {
-                    $finalAiText = $continuationContent;
-                }
-
-                // Cek apakah model masih butuh memanggil tool lanjutan berikutnya
-                $nextCalls = $continuationResponse['message']['tool_calls'] ?? null;
-                $toolCalls = (!empty($nextCalls) && is_array($nextCalls)) ? $nextCalls : null;
+                $aiResponse = $onHeartbeat === null
+                    ? $aiRouter->chatWithFailover($history, $tools, $systemPrompt, $attachments)
+                    : $aiRouter->chatWithFailover($history, $tools, $systemPrompt, $attachments, [], $onHeartbeat);
             } catch (\Throwable $e) {
-                $continuationError = $e->getMessage();
-                break;
-            }
-        }
+                \Illuminate\Support\Facades\Log::error('Workspace chat AI failed', [
+                    'project_id' => $project->id,
+                    'subdomain' => $project->subdomain,
+                    'error' => $e->getMessage(),
+                ]);
 
-        // 4.5 Jaring Pengaman Otomatis Khusus Gambar (Upload & Generated):
-        // Jika AI tidak memanggil write_file / patch_file untuk logo atau favicon yang diunggah
-        $hasWriteOrPatch = collect($toolExecutionResults)->contains(fn($te) => in_array($te['tool'], ['write_file', 'patch_file']));
-        if (!$hasWriteOrPatch) {
-            $savedImgUrl = null;
-            $savedImgRel = null;
-            foreach ($toolExecutionResults as $te) {
-                if (in_array($te['tool'], ['generate_image', 'save_uploaded_image']) && ($te['result']['status'] ?? '') === 'success') {
-                    $savedImgUrl = $te['result']['web_url'] ?? null;
-                    $savedImgRel = $te['result']['relative_url'] ?? null;
-                    break;
+                // Hapus pesan user yang gagal agar tidak mengotori konteks riwayat saat user mencoba ulang
+                $userMessage->delete();
+
+                return [
+                    'http_status' => 422,
+                    'payload' => [
+                        'status' => 'error',
+                        'message' => 'Layanan AI sedang sibuk atau mengalami gangguan sementara saat ini. Silakan coba kirim ulang beberapa saat lagi.',
+                    ],
+                ];
+            }
+
+            $tokensUsed = $aiResponse['usage']['total_tokens'] ?? 1000;
+            $creditsDeducted = $tokensUsed;
+            $preferredProviderId = isset($aiResponse['provider_id']) ? (int) $aiResponse['provider_id'] : null;
+            $preferredModel = !empty($aiResponse['model_used']) ? (string) $aiResponse['model_used'] : null;
+
+            // Potong kredit user
+            $user->decrement('ai_credits', $creditsDeducted);
+
+            // 4. Agentic Tool Execution Loop
+            $toolCalls = $aiResponse['message']['tool_calls'] ?? null;
+            $toolExecutionResults = [];
+            $allToolCalls = [];
+            $finalAiText = $aiResponse['message']['content'] ?? '';
+            $continuationError = null;
+
+            // Jika model pertama merespons kosong tanpa tool call maupun teks, otomatis coba model cadangan
+            if (empty($toolCalls) && trim((string) $finalAiText) === '') {
+                $retryExcluded = [];
+                if (!empty($aiResponse['provider_id']) && !empty($aiResponse['model_used'])) {
+                    $retryExcluded[] = "{$aiResponse['provider_id']}:{$aiResponse['model_used']}";
+                } elseif (!empty($aiResponse['model_used'])) {
+                    $retryExcluded[] = (string) $aiResponse['model_used'];
+                }
+
+                try {
+                    if ($onProgress) {
+                        $onProgress('Mencoba model AI cadangan untuk menghasilkan respons lengkap...');
+                    }
+                    $nudgeHistory = array_merge($history, [
+                        ['role' => 'user', 'content' => 'Respon sebelumnya kosong. Baca PRD.md serta PROJECT_CONTEXT.md lalu langsung panggil tool `write_file` atau `patch_file` untuk menerapkan perubahan lengkap ke workspace (tanpa emoji Unicode, wajib ikon SVG responsif), atau jawab pertanyaan pengguna secara jelas.'],
+                    ]);
+                    $retryResponse = $onHeartbeat === null
+                        ? (empty($retryExcluded)
+                            ? $aiRouter->chatWithFailover($nudgeHistory, $tools, $systemPrompt, $attachments)
+                            : $aiRouter->chatWithFailover($nudgeHistory, $tools, $systemPrompt, $attachments, $retryExcluded))
+                        : $aiRouter->chatWithFailover($nudgeHistory, $tools, $systemPrompt, $attachments, $retryExcluded, $onHeartbeat);
+
+                    $aiResponse = $retryResponse;
+                    $preferredProviderId = isset($retryResponse['provider_id']) ? (int) $retryResponse['provider_id'] : $preferredProviderId;
+                    $preferredModel = !empty($retryResponse['model_used']) ? (string) $retryResponse['model_used'] : $preferredModel;
+                    $tokensUsed += (int) ($retryResponse['usage']['total_tokens'] ?? 0);
+                    $toolCalls = $retryResponse['message']['tool_calls'] ?? null;
+                    $finalAiText = $retryResponse['message']['content'] ?? '';
+                } catch (\Throwable $retryEx) {
+                    \Illuminate\Support\Facades\Log::warning('Workspace chat empty-response failover failed', [
+                        'project_id' => $project->id,
+                        'error' => $retryEx->getMessage(),
+                    ]);
                 }
             }
-            if (!$savedImgUrl && !empty($attachments)) {
-                $firstImg = collect($attachments)->first(fn($a) => str_starts_with($a['mime_type'] ?? '', 'image/'));
-                if ($firstImg) {
-                    $savedImgUrl = $firstImg['url'];
-                    $savedImgRel = $firstImg['path'];
+
+            $maxRounds = 12; // Maksimal 12 putaran agentic untuk perubahan multi-berkas PRD tanpa batas waktu kaku
+            $round = 0;
+            $writtenFilesInChat = [];
+
+            while (!empty($toolCalls) && is_array($toolCalls) && $round < $maxRounds) {
+                $round++;
+                if ($onProgress) {
+                    $onProgress("Putaran {$round}: Menerapkan perubahan kode dan memverifikasi hasil...");
                 }
-            }
+                $pendingToolCallsThisRound = $toolCalls;
+                $toolResultsThisRound = [];
 
-            $lowerPrompt = strtolower($validated['prompt']);
-            $isLogoRequest = str_contains($lowerPrompt, 'logo') || str_contains($lowerPrompt, 'ikon');
-            $isFaviconRequest = str_contains($lowerPrompt, 'favicon') || str_contains($lowerPrompt, 'icon');
+                foreach ($toolCalls as $call) {
+                    $funcName = $call['function']['name'] ?? '';
+                    $rawArgs  = $call['function']['arguments'] ?? '{}';
+                    $args     = is_string($rawArgs) ? (json_decode($rawArgs, true) ?? []) : $rawArgs;
 
-            if ($savedImgUrl && ($isLogoRequest || $isFaviconRequest) && File::exists("{$storagePath}/{$primaryFile}")) {
-                $currentCode = File::get("{$storagePath}/{$primaryFile}");
-                $updatedCode = $currentCode;
-                $effectiveImgUrl = $savedImgUrl;
+                    if (in_array($funcName, ['write_file', 'patch_file'], true) && empty($args['relative_path']) && !empty($args['path'])) {
+                        $args['relative_path'] = $args['path'];
+                    }
 
-                // 1. Jika permintaan terkait Logo
-                if ($isLogoRequest) {
-                    $logoPattern = '/(<img[^>]+src=["\'])([^"\']+)(["\'][^>]*alt=["\'][^"\']*logo[^"\']*["\'][^>]*>)/i';
-                    if (preg_match($logoPattern, $updatedCode)) {
-                        $updatedCode = preg_replace($logoPattern, '$1' . $effectiveImgUrl . '$3', $updatedCode);
-                    } else {
-                        $altFirstPattern = '/(<img[^>]+alt=["\'][^"\']*logo[^"\']*["\'][^>]+src=["\'])([^"\']+)(["\'][^>]*>)/i';
-                        if (preg_match($altFirstPattern, $updatedCode)) {
-                            $updatedCode = preg_replace($altFirstPattern, '$1' . $effectiveImgUrl . '$3', $updatedCode);
-                        } else {
-                            $headerImgPattern = '/(<header[^>]*>[\s\S]*?<img[^>]+src=["\'])([^"\']+)(["\'])/i';
-                            if (preg_match($headerImgPattern, $updatedCode)) {
-                                $updatedCode = preg_replace($headerImgPattern, '$1' . $effectiveImgUrl . '$3', $updatedCode, 1);
+                    $execResult = $toolExecutor->executeToolCall($project, $funcName, $args);
+
+                    if (in_array($funcName, ['write_file', 'patch_file'], true) && ($execResult['status'] ?? '') === 'success') {
+                        $writtenFile = $execResult['file'] ?? ($args['relative_path'] ?? '');
+                        $normWritten = ltrim(str_replace('\\', '/', $writtenFile), '/');
+                        if ($normWritten !== '') {
+                            $writtenFilesInChat[] = $normWritten;
+                        }
+                        $runner = app(\App\Services\Hosting\WorkspacePhpRunner::class);
+
+                        if (in_array($normWritten, ['public/index.php', 'public/index.html'], true)) {
+                            $inspection = $runner->inspectGeneratedPage($project, $normWritten);
+                            $chatIssues = [];
+                            if (!($inspection['ok'] ?? true)) {
+                                $chatIssues[] = $inspection['error'];
+                            } elseif ($inspection['main_content_chars'] < 45 && $inspection['section_count'] < 1) {
+                                $chatIssues[] = "Halaman {$normWritten} hanya memiliki navbar/footer tanpa isi konten <main>. WAJIB tulis seluruh seksi PRD ke dalam <main>.";
+                            }
+                            if ($inspection['has_emojis'] ?? false) {
+                                $chatIssues[] = "Ditemukan emoji Unicode di {$normWritten}. WAJIB ganti semua emoji dengan inline `<svg>` icon responsif.";
+                            }
+                            if (!empty($chatIssues)) {
+                                $execResult['php_validation_error'] = $chatIssues[0];
+                                $execResult['action_required'] = implode(' ', $chatIssues) . ' WAJIB segera perbaiki dengan write_file atau patch_file sebelum menjawab pengguna.';
+                            }
+                        } elseif ($normWritten !== '' && str_ends_with(strtolower($normWritten), '.php')) {
+                            $phpValidation = $runner->validatePhpFile($project, $normWritten);
+                            if (!($phpValidation['ok'] ?? true)) {
+                                $execResult['php_validation_error'] = $phpValidation['error'];
+                                $execResult['action_required'] = 'Berkas PHP gagal dijalankan. WAJIB segera perbaiki error ini dengan write_file atau patch_file sebelum menjawab pengguna.';
                             }
                         }
                     }
+
+                    $entry = [
+                        'call_id' => $call['id'] ?? null,
+                        'tool'    => $funcName,
+                        'result'  => $execResult,
+                    ];
+                    $toolExecutionResults[] = $entry;
+                    $toolResultsThisRound[] = $entry;
+
+                    $cleanCall = $call;
+                    unset($cleanCall['_gemini_part']);
+                    $allToolCalls[] = $cleanCall;
                 }
 
-                // 2. Jika permintaan terkait Favicon
-                if ($isFaviconRequest) {
-                    $favPattern = '/(<link[^>]+rel=["\'](?:shortcut )?icon["\'][^>]+href=["\'])([^"\']+)(["\'][^>]*>)/i';
-                    if (preg_match($favPattern, $updatedCode)) {
-                        $updatedCode = preg_replace($favPattern, '$1' . $effectiveImgUrl . '$3', $updatedCode);
-                    } else {
-                        $favHrefFirst = '/(<link[^>]+href=["\'])([^"\']+)(["\'][^>]+rel=["\'](?:shortcut )?icon["\'][^>]*>)/i';
-                        if (preg_match($favHrefFirst, $updatedCode)) {
-                            $updatedCode = preg_replace($favHrefFirst, '$1' . $effectiveImgUrl . '$3', $updatedCode);
-                        }
+                // Kirim hasil eksekusi tools kembali ke AI agar AI memproses langkah selanjutnya
+                try {
+                    $continuationHistory = array_merge(
+                        [['role' => 'system', 'content' => $systemPrompt]],
+                        $history
+                    );
+                    if ($round > 1 && !empty($writtenFilesInChat)) {
+                        $continuationHistory[] = [
+                            'role' => 'assistant',
+                            'content' => 'Berkas yang sudah dimodifikasi pada putaran sebelumnya: ' . implode(', ', array_unique($writtenFilesInChat)) . '.',
+                        ];
+                    }
+
+                    $continuationResponse = $aiRouter->chatWithToolResults(
+                        $continuationHistory,
+                        $tools,
+                        $systemPrompt,
+                        $pendingToolCallsThisRound,
+                        $toolResultsThisRound,
+                        $attachments,
+                        [],
+                        $preferredProviderId,
+                        $preferredModel,
+                        $onHeartbeat
+                    );
+
+                    $tokensUsed += $continuationResponse['usage']['total_tokens'] ?? 0;
+                    $continuationContent = trim($continuationResponse['message']['content'] ?? '');
+                    if (!empty($continuationContent)) {
+                        $finalAiText = $continuationContent;
+                    }
+
+                    // Cek apakah model masih butuh memanggil tool lanjutan berikutnya
+                    $nextCalls = $continuationResponse['message']['tool_calls'] ?? null;
+                    $toolCalls = (!empty($nextCalls) && is_array($nextCalls)) ? $nextCalls : null;
+                } catch (\Throwable $e) {
+                    $continuationError = $e->getMessage();
+                    break;
+                }
+            }
+
+            // 4.5 Jaring Pengaman Otomatis Khusus Gambar (Upload & Generated):
+            // Jika AI tidak memanggil write_file / patch_file untuk logo atau favicon yang diunggah
+            $hasWriteOrPatch = collect($toolExecutionResults)->contains(fn($te) => in_array($te['tool'], ['write_file', 'patch_file']));
+            if (!$hasWriteOrPatch) {
+                $savedImgUrl = null;
+                foreach ($toolExecutionResults as $te) {
+                    if (in_array($te['tool'], ['generate_image', 'save_uploaded_image']) && ($te['result']['status'] ?? '') === 'success') {
+                        $savedImgUrl = $te['result']['web_url'] ?? null;
+                        break;
+                    }
+                }
+                if (!$savedImgUrl && !empty($attachments)) {
+                    $firstImg = collect($attachments)->first(fn($a) => str_starts_with($a['mime_type'] ?? '', 'image/'));
+                    if ($firstImg) {
+                        $savedImgUrl = $firstImg['url'];
                     }
                 }
 
-                if ($updatedCode !== $currentCode) {
-                    File::put("{$storagePath}/{$primaryFile}", $updatedCode);
-                    $autoPatchCall = [
-                        'id' => 'auto_patch_' . uniqid(),
-                        'type' => 'function',
-                        'function' => [
-                            'name' => 'patch_file',
-                            'arguments' => json_encode([
-                                'relative_path' => $primaryFile,
-                                'reason' => 'Pemasangan otomatis aset logo/favicon ke kode sumber berkas utama',
-                            ]),
-                        ],
-                    ];
-                    $allToolCalls[] = $autoPatchCall;
-                    $toolExecutionResults[] = [
-                        'call_id' => $autoPatchCall['id'],
-                        'tool' => 'patch_file',
-                        'result' => [
-                            'status' => 'success',
-                            'file' => $primaryFile,
-                            'message' => 'Aset logo/favicon berhasil dipasang ke berkas ' . $primaryFile,
-                        ],
-                    ];
-                }
-            }
-        }
+                $lowerPrompt = strtolower($validated['prompt']);
+                $isLogoRequest = str_contains($lowerPrompt, 'logo') || str_contains($lowerPrompt, 'ikon');
+                $isFaviconRequest = str_contains($lowerPrompt, 'favicon') || str_contains($lowerPrompt, 'icon');
 
-        // Jaring Pengaman Otomatis (Failsafe Auto Code-Block Extractor):
-        // Jika model AI tidak menghasilkan tool_calls formal namun menyertakan blok kode di dalam pesan teks,
-        // sistem secara otomatis mengekstrak blok kode tersebut dan menulisnya langsung ke berkas terkait di disk!
-        if (empty($allToolCalls) && !empty($finalAiText)) {
-            $msgContent = $finalAiText;
-            if (preg_match('/```(?:php|html|phtml)?\s*\n([\s\S]*?)```/i', $msgContent, $codeMatches)) {
-                $extractedCode = trim($codeMatches[1]);
-                if (str_contains($extractedCode, '<?php') || str_contains($extractedCode, '<html') || str_contains($extractedCode, '<!DOCTYPE') || str_contains($extractedCode, '<body') || str_contains($extractedCode, '<div')) {
-                    $targetFile = $primaryFile ?: 'public/index.html';
-                    if (preg_match('/(?:file|berkas|ke)\s+[`"\'\s]*([a-zA-Z0-9_\-\.\/]+\.(?:php|html|js|css|tsx|jsx))[`"\'\s]*/i', $msgContent, $fileMatches)) {
-                        $candidate = trim($fileMatches[1]);
-                        if (!str_contains($candidate, '..')) {
-                            $targetFile = $candidate;
+                if ($savedImgUrl && ($isLogoRequest || $isFaviconRequest) && File::exists("{$storagePath}/{$primaryFile}")) {
+                    $currentCode = File::get("{$storagePath}/{$primaryFile}");
+                    $updatedCode = $currentCode;
+                    $effectiveImgUrl = $savedImgUrl;
+
+                    if ($isLogoRequest) {
+                        $logoPattern = '/(<img[^>]+src=["\'])([^"\']+)(["\'][^>]*alt=["\'][^"\']*logo[^"\']*["\'][^>]*>)/i';
+                        if (preg_match($logoPattern, $updatedCode)) {
+                            $updatedCode = preg_replace($logoPattern, '$1' . $effectiveImgUrl . '$3', $updatedCode);
+                        } else {
+                            $altFirstPattern = '/(<img[^>]+alt=["\'][^"\']*logo[^"\']*["\'][^>]+src=["\'])([^"\']+)(["\'][^>]*>)/i';
+                            if (preg_match($altFirstPattern, $updatedCode)) {
+                                $updatedCode = preg_replace($altFirstPattern, '$1' . $effectiveImgUrl . '$3', $updatedCode);
+                            } else {
+                                $headerImgPattern = '/(<header[^>]*>[\s\S]*?<img[^>]+src=["\'])([^"\']+)(["\'])/i';
+                                if (preg_match($headerImgPattern, $updatedCode)) {
+                                    $updatedCode = preg_replace($headerImgPattern, '$1' . $effectiveImgUrl . '$3', $updatedCode, 1);
+                                }
+                            }
                         }
                     }
 
-                    // Jaring pengaman: Jika berkas target adalah PHP, pastikan database/includes ada agar tidak 500
-                    if (str_ends_with($targetFile, '.php')) {
-                        $incDir = "{$storagePath}/includes";
-                        $dbDir = "{$storagePath}/database";
-                        File::ensureDirectoryExists($incDir);
-                        File::ensureDirectoryExists($dbDir);
-                        if (!File::exists("{$incDir}/db.php")) {
-                            $sqlitePath = "{$dbDir}/database.sqlite";
-                            if (!File::exists($sqlitePath)) { @touch($sqlitePath); }
-                            File::put("{$incDir}/db.php", "<?php\n\$pdo = null;\ntry {\n    \$pdo = new PDO('sqlite:' . __DIR__ . '/../database/database.sqlite');\n    \$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);\n} catch (Exception \$e) {}\n");
+                    if ($isFaviconRequest) {
+                        $favPattern = '/(<link[^>]+rel=["\'](?:shortcut )?icon["\'][^>]+href=["\'])([^"\']+)(["\'][^>]*>)/i';
+                        if (preg_match($favPattern, $updatedCode)) {
+                            $updatedCode = preg_replace($favPattern, '$1' . $effectiveImgUrl . '$3', $updatedCode);
+                        } else {
+                            $favHrefFirst = '/(<link[^>]+href=["\'])([^"\']+)(["\'][^>]+rel=["\'](?:shortcut )?icon["\'][^>]*>)/i';
+                            if (preg_match($favHrefFirst, $updatedCode)) {
+                                $updatedCode = preg_replace($favHrefFirst, '$1' . $effectiveImgUrl . '$3', $updatedCode);
+                            }
                         }
                     }
 
-                    $syntheticCall = [
-                        'id' => 'auto_' . uniqid(),
-                        'type' => 'function',
-                        'function' => [
-                            'name' => 'write_file',
-                            'arguments' => json_encode([
-                                'relative_path' => $targetFile,
-                                'content' => $extractedCode,
-                            ]),
-                        ],
-                    ];
-
-                    $allToolCalls[] = $syntheticCall;
-                    $execResult = $toolExecutor->executeToolCall($project, 'write_file', [
-                        'relative_path' => $targetFile,
-                        'content' => $extractedCode,
-                    ]);
-
-                    $toolExecutionResults[] = [
-                        'call_id' => $syntheticCall['id'],
-                        'tool' => 'write_file',
-                        'result' => $execResult,
-                    ];
+                    if ($updatedCode !== $currentCode) {
+                        File::put("{$storagePath}/{$primaryFile}", $updatedCode);
+                        $autoPatchCall = [
+                            'id' => 'auto_patch_' . uniqid(),
+                            'type' => 'function',
+                            'function' => [
+                                'name' => 'patch_file',
+                                'arguments' => json_encode([
+                                    'relative_path' => $primaryFile,
+                                    'reason' => 'Pemasangan otomatis aset logo/favicon ke kode sumber berkas utama',
+                                ]),
+                            ],
+                        ];
+                        $allToolCalls[] = $autoPatchCall;
+                        $toolExecutionResults[] = [
+                            'call_id' => $autoPatchCall['id'],
+                            'tool' => 'patch_file',
+                            'result' => [
+                                'status' => 'success',
+                                'file' => $primaryFile,
+                                'message' => 'Aset logo/favicon berhasil dipasang ke berkas ' . $primaryFile,
+                            ],
+                        ];
+                    }
                 }
             }
-        }
 
-        // 5. Simpan respon asisten
-        // Bersihkan emoji dari seluruh isi respon agar tampilan profesional, bersih, dan tanpa emoji
-        $replyContent = \App\Services\Ai\AiSkillsPrompt::stripRawEmojis((string) $finalAiText);
+            // Jaring Pengaman Otomatis (Failsafe Auto Code-Block Extractor)
+            if (empty($allToolCalls) && !empty($finalAiText)) {
+                $msgContent = $finalAiText;
+                if (preg_match('/```(?:php|html|phtml)?\s*\n([\s\S]*?)```/i', $msgContent, $codeMatches)) {
+                    $extractedCode = trim($codeMatches[1]);
+                    if (str_contains($extractedCode, '<?php') || str_contains($extractedCode, '<html') || str_contains($extractedCode, '<!DOCTYPE') || str_contains($extractedCode, '<body') || str_contains($extractedCode, '<div')) {
+                        $targetFile = $primaryFile ?: 'public/index.html';
+                        if (preg_match('/(?:file|berkas|ke)\s+[`"\'\s]*([a-zA-Z0-9_\-\.\/]+\.(?:php|html|js|css|tsx|jsx))[`"\'\s]*/i', $msgContent, $fileMatches)) {
+                            $candidate = trim($fileMatches[1]);
+                            if (!str_contains($candidate, '..')) {
+                                $targetFile = $candidate;
+                            }
+                        }
 
-        $isGeneric = empty($replyContent) || in_array($replyContent, [
-            'Kode aplikasi telah berhasil diperbarui.',
-            'Saya telah memodifikasi berkas aplikasi sesuai instruksi Anda.',
-        ]);
+                        if (str_ends_with($targetFile, '.php')) {
+                            $incDir = "{$storagePath}/includes";
+                            $dbDir = "{$storagePath}/database";
+                            File::ensureDirectoryExists($incDir);
+                            File::ensureDirectoryExists($dbDir);
+                            if (!File::exists("{$incDir}/db.php")) {
+                                $sqlitePath = "{$dbDir}/database.sqlite";
+                                if (!File::exists($sqlitePath)) { @touch($sqlitePath); }
+                                File::put("{$incDir}/db.php", "<?php\n\$pdo = null;\ntry {\n    \$pdo = new PDO('sqlite:' . __DIR__ . '/../database/database.sqlite');\n    \$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);\n} catch (Exception \$e) {}\n");
+                            }
+                        }
 
-        // Jika balasan AI kosong atau generik, minta model AI sendiri untuk menulis penjelasan langsung secara cerdas dan mendalam
-        if ($isGeneric && !empty($toolExecutionResults)) {
-            try {
-                $explainPrompt = "Operasi rekayasa berikut telah sukses diterapkan ke dalam ruang kerja proyek:\n";
-                foreach ($toolExecutionResults as $ter) {
-                    $toolName = $ter['tool'];
-                    $resData = is_array($ter['result']) ? json_encode($ter['result']) : (string) $ter['result'];
-                    $explainPrompt .= "- {$toolName}: {$resData}\n";
+                        $syntheticCall = [
+                            'id' => 'auto_' . uniqid(),
+                            'type' => 'function',
+                            'function' => [
+                                'name' => 'write_file',
+                                'arguments' => json_encode([
+                                    'relative_path' => $targetFile,
+                                    'content' => $extractedCode,
+                                ]),
+                            ],
+                        ];
+
+                        $allToolCalls[] = $syntheticCall;
+                        $execResult = $toolExecutor->executeToolCall($project, 'write_file', [
+                            'relative_path' => $targetFile,
+                            'content' => $extractedCode,
+                        ]);
+
+                        $toolExecutionResults[] = [
+                            'call_id' => $syntheticCall['id'],
+                            'tool' => 'write_file',
+                            'result' => $execResult,
+                        ];
+                    }
                 }
-                $explainPrompt .= "\nPermintaan asli pengguna: \"" . $validated['prompt'] . "\"\n\n"
-                    . "Sekarang berikan tanggapan langsung kepada pengguna yang menjelaskan secara rinci, cerdas, bersahabat, dan jelas apa saja yang baru saja Anda ubah pada kode/tata letak web, sebutkan bagian atau seksi yang dimodifikasi, dan bagaimana hasilnya sesuai dengan permintaan pengguna. "
-                    . "DILARANG KERAS menggunakan emoji apapun. JANGAN gunakan respon template atau kalimat pembuka/penutup yang kaku.";
-
-                $explainResponse = $aiRouter->chatWithFailover(
-                    array_merge($history, [['role' => 'user', 'content' => $explainPrompt]]),
-                    [],
-                    $systemPrompt,
-                    []
-                );
-
-                $tokensUsed += $explainResponse['usage']['total_tokens'] ?? 0;
-                $generatedExplanation = trim($explainResponse['message']['content'] ?? '');
-                if (!empty($generatedExplanation)) {
-                    $replyContent = \App\Services\Ai\AiSkillsPrompt::stripRawEmojis($generatedExplanation);
-                    $isGeneric = false;
-                }
-            } catch (\Throwable $e) {
-                // Lanjut ke fallback organik non-template di bawah
             }
-        }
 
-        if ($isGeneric) {
-            $writtenFiles = array_values(array_filter(array_map(fn($te) => $te['result']['file'] ?? null, $toolExecutionResults)));
-            if (!empty($writtenFiles)) {
-                $replyContent = 'Berkas berikut telah diperbarui langsung oleh AI: ' . implode(', ', array_unique($writtenFiles)) . '.';
-                if ($continuationError) {
-                    \Illuminate\Support\Facades\Log::warning('Workspace chat continuation interrupted after file writes', [
+            // 5. Simpan respon asisten (bebas emoji)
+            $replyContent = \App\Services\Ai\AiSkillsPrompt::stripRawEmojis((string) $finalAiText);
+
+            $isGeneric = empty($replyContent) || in_array($replyContent, [
+                'Kode aplikasi telah berhasil diperbarui.',
+                'Saya telah memodifikasi berkas aplikasi sesuai instruksi Anda.',
+            ]);
+
+            if ($isGeneric && !empty($toolExecutionResults)) {
+                try {
+                    $explainPrompt = "Operasi rekayasa berikut telah sukses diterapkan ke dalam ruang kerja proyek:\n";
+                    foreach ($toolExecutionResults as $ter) {
+                        $toolName = $ter['tool'];
+                        $resData = is_array($ter['result']) ? json_encode($ter['result']) : (string) $ter['result'];
+                        $explainPrompt .= "- {$toolName}: {$resData}\n";
+                    }
+                    $explainPrompt .= "\nPermintaan asli pengguna: \"" . $validated['prompt'] . "\"\n\n"
+                        . "Sekarang berikan tanggapan langsung kepada pengguna yang menjelaskan secara rinci, cerdas, bersahabat, dan jelas apa saja yang baru saja Anda ubah pada kode/tata letak web, sebutkan bagian atau seksi yang dimodifikasi, dan bagaimana hasilnya sesuai dengan permintaan pengguna. "
+                        . "DILARANG KERAS menggunakan emoji apapun. JANGAN gunakan respon template atau kalimat pembuka/penutup yang kaku.";
+
+                    $explainResponse = $onHeartbeat === null
+                        ? $aiRouter->chatWithFailover(
+                            array_merge($history, [['role' => 'user', 'content' => $explainPrompt]]),
+                            [],
+                            $systemPrompt,
+                            []
+                        )
+                        : $aiRouter->chatWithFailover(
+                            array_merge($history, [['role' => 'user', 'content' => $explainPrompt]]),
+                            [],
+                            $systemPrompt,
+                            [],
+                            [],
+                            $onHeartbeat
+                        );
+
+                    $tokensUsed += $explainResponse['usage']['total_tokens'] ?? 0;
+                    $generatedExplanation = trim($explainResponse['message']['content'] ?? '');
+                    if (!empty($generatedExplanation)) {
+                        $replyContent = \App\Services\Ai\AiSkillsPrompt::stripRawEmojis($generatedExplanation);
+                        $isGeneric = false;
+                    }
+                } catch (\Throwable $e) {
+                    // Lanjut ke ringkasan berkas nyata
+                }
+            }
+
+            if ($isGeneric) {
+                $writtenFiles = array_values(array_filter(array_map(fn($te) => $te['result']['file'] ?? null, $toolExecutionResults)));
+                if (!empty($writtenFiles)) {
+                    $replyContent = 'Berkas berikut telah diperbarui langsung oleh AI: ' . implode(', ', array_unique($writtenFiles)) . '.';
+                    if ($continuationError) {
+                        \Illuminate\Support\Facades\Log::warning('Workspace chat continuation interrupted after file writes', [
+                            'project_id' => $project->id,
+                            'error' => $continuationError,
+                        ]);
+                    }
+                } elseif ($continuationError) {
+                    \Illuminate\Support\Facades\Log::warning('Workspace chat continuation failed', [
                         'project_id' => $project->id,
                         'error' => $continuationError,
                     ]);
+                    return [
+                        'http_status' => 503,
+                        'payload' => [
+                            'status' => 'error',
+                            'message' => 'Layanan AI sedang sibuk atau mengalami gangguan sementara saat ini. Silakan coba kirim ulang beberapa saat lagi.',
+                        ],
+                    ];
+                } else {
+                    return [
+                        'http_status' => 503,
+                        'payload' => [
+                            'status' => 'error',
+                            'message' => 'Layanan AI sedang sibuk dan tidak mengembalikan perubahan berkas. Silakan coba kirim ulang beberapa saat lagi.',
+                        ],
+                    ];
                 }
-            } elseif ($continuationError) {
-                \Illuminate\Support\Facades\Log::warning('Workspace chat continuation failed', [
-                    'project_id' => $project->id,
-                    'error' => $continuationError,
-                ]);
-                return response()->json([
-                    'status' => 'error',
-                    'message' => 'Layanan AI sedang sibuk atau mengalami gangguan sementara saat ini. Silakan coba kirim ulang beberapa saat lagi.',
-                ], 503);
-            } else {
-                return response()->json([
-                    'status' => 'error',
-                    'message' => 'Layanan AI sedang sibuk dan tidak mengembalikan perubahan berkas. Silakan coba kirim ulang beberapa saat lagi.',
-                ], 503);
             }
+
+            $providerLabel = ($aiResponse['provider_used'] ?? 'AI Provider') . (!empty($aiResponse['model_used']) ? ' (' . $aiResponse['model_used'] . ')' : '');
+            $assistantMessage = ProjectMessage::create([
+                'project_id' => $project->id,
+                'role' => 'assistant',
+                'content' => $replyContent,
+                'tool_calls' => !empty($allToolCalls) ? $allToolCalls : null,
+                'provider_used' => $providerLabel,
+                'tokens_used' => $tokensUsed,
+                'credits_deducted' => $creditsDeducted,
+            ]);
+
+            return [
+                'http_status' => 200,
+                'payload' => [
+                    'status' => 'success',
+                    'reply' => $assistantMessage->content,
+                    'user_message' => $userMessage,
+                    'assistant_message' => $assistantMessage,
+                    'tool_executions' => $toolExecutionResults,
+                    'tokens_used' => $tokensUsed,
+                    'remaining_credits' => $user->fresh()->ai_credits,
+                ],
+            ];
+        };
+
+        if ($request->header('X-Stream-Progress') === '1') {
+            return response()->stream(function () use ($executeChat) {
+                @ini_set('output_buffering', 'off');
+                @ini_set('zlib.output_compression', '0');
+
+                $startedAt = microtime(true);
+                $emit = static function (array $frame): void {
+                    echo json_encode($frame, JSON_UNESCAPED_UNICODE) . "\n";
+                    if (ob_get_level() > 0) {
+                        @ob_flush();
+                    }
+                    @flush();
+                };
+
+                $emit(['type' => 'start', 'elapsed' => 0]);
+
+                $onHeartbeat = static function () use ($emit, $startedAt): void {
+                    $emit([
+                        'type' => 'heartbeat',
+                        'elapsed' => (int) round(microtime(true) - $startedAt),
+                    ]);
+                };
+
+                $onProgress = static function (string $label) use ($emit, $startedAt): void {
+                    $emit([
+                        'type' => 'progress',
+                        'message' => $label,
+                        'elapsed' => (int) round(microtime(true) - $startedAt),
+                    ]);
+                };
+
+                $outcome = $executeChat($onHeartbeat, $onProgress);
+
+                $emit([
+                    'type' => 'result',
+                    'http_status' => $outcome['http_status'],
+                    'data' => $outcome['payload'],
+                ]);
+            }, 200, [
+                'Content-Type' => 'application/x-ndjson; charset=UTF-8',
+                'Cache-Control' => 'no-cache, no-store, must-revalidate',
+                'X-Accel-Buffering' => 'no',
+            ]);
         }
 
-        $providerLabel = ($aiResponse['provider_used'] ?? 'AI Provider') . (!empty($aiResponse['model_used']) ? ' (' . $aiResponse['model_used'] . ')' : '');
-        $assistantMessage = ProjectMessage::create([
-            'project_id' => $project->id,
-            'role' => 'assistant',
-            'content' => $replyContent,
-            'tool_calls' => !empty($allToolCalls) ? $allToolCalls : null,
-            'provider_used' => $providerLabel,
-            'tokens_used' => $tokensUsed,
-            'credits_deducted' => $creditsDeducted,
-        ]);
+        $outcome = $executeChat(null, null);
 
-        return response()->json([
-            'status' => 'success',
-            'reply' => $assistantMessage->content,
-            'user_message' => $userMessage,
-            'assistant_message' => $assistantMessage,
-            'tool_executions' => $toolExecutionResults,
-            'tokens_used' => $tokensUsed,
-            'remaining_credits' => $user->fresh()->ai_credits,
-        ]);
+        return response()->json($outcome['payload'], $outcome['http_status']);
     }
 
     public function getFiles(Project $project): JsonResponse
@@ -585,7 +695,7 @@ class WorkspaceChatController extends Controller
             $allFiles = \Illuminate\Support\Facades\File::allFiles($storagePath);
             foreach ($allFiles as $file) {
                 $relative = str_replace('\\', '/', substr($file->getPathname(), strlen($storagePath) + 1));
-                if (!str_starts_with($relative, 'android-scaffold')) {
+                if (!str_starts_with($relative, 'android-scaffold') && $relative !== '.generation_state.json') {
                     $files[] = [
                         'name' => $file->getFilename(),
                         'path' => $relative,

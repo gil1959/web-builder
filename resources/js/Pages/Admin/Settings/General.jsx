@@ -1726,10 +1726,13 @@ export default function General({
                             )}
 
                             {subdomainCfg.mode === 'subdomain_wildcard' && (
-                                <div className="p-4 rounded-[12px] bg-amber-50 border border-amber-200 text-[11px] text-amber-900 space-y-1">
-                                    <div className="font-bold">Catatan Mode Wildcard DNS:</div>
+                                <div className="p-4 rounded-[12px] bg-amber-50 border border-amber-200 text-[11px] text-amber-900 space-y-1.5">
+                                    <div className="font-bold">Konfigurasi Wajib Wildcard DNS (Cloudflare + cPanel tanpa terminal):</div>
                                     <p>
-                                        Pastikan Anda telah menambahkan record DNS <span className="font-mono font-bold">*</span> dan subdomain wildcard <span className="font-mono font-bold">*.{subdomainCfg.root_domain || 'domainanda.com'}</span> yang diarahkan ke <span className="font-mono font-bold">public_html</span> serta dilindungi SSL Wildcard (Cloudflare Full SSL atau Wildcard AutoSSL), agar subdomain tidak memunculkan peringatan SSL browser.
+                                        1. Di <strong>Cloudflare DNS</strong>, tambahkan A record wildcard menuju IP server hosting (misal <span className="font-mono font-bold">*</span> untuk <span className="font-mono font-bold">*.sividev.com</span> dengan Proxy Oranye, atau <span className="font-mono font-bold">*.app</span> dengan <strong>DNS Only / Awan Abu-abu</strong> karena Cloudflare Free SSL hanya mendukung wildcard 1 tingkat).
+                                    </p>
+                                    <p>
+                                        2. Di <strong>cPanel -&gt; Domains -&gt; Create A New Domain</strong>, tambahkan <span className="font-mono font-bold">*.{subdomainCfg.root_domain || 'domainanda.com'}</span> dan arahkan Document Root ke <span className="font-mono font-bold">public_html</span> (jangan centang &quot;Share document root&quot; bila diarahkan ke folder lain).
                                     </p>
                                 </div>
                             )}

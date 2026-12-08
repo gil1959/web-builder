@@ -1,9 +1,19 @@
+# Mencegah LiteSpeed shared hosting (cPanel tanpa terminal) memutus proses AI panjang
+<IfModule LiteSpeed>
+    RewriteEngine On
+    RewriteRule .* - [E=noabort:1,E=noconntimeout:1]
+</IfModule>
+
 <IfModule mod_rewrite.c>
     <IfModule mod_negotiation.c>
         Options -MultiViews -Indexes
     </IfModule>
 
     RewriteEngine On
+
+    # Nonaktifkan buffering gzip & timeout LiteSpeed pada endpoint streaming AI
+    RewriteCond %{REQUEST_URI} ^/(projects/[0-9]+/generate-step|workspace/[^/]+/chat) [NC]
+    RewriteRule .* - [E=noabort:1,E=noconntimeout:1,E=no-gzip:1]
 
     # Handle Authorization & XSRF Headers
     RewriteCond %{HTTP:Authorization} .

@@ -11,6 +11,7 @@ use Inertia\Inertia;
 use Inertia\Response;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\JsonResponse;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 use Illuminate\Support\Str;
 
 class ProjectController extends Controller
@@ -207,6 +208,32 @@ class ProjectController extends Controller
             'android_app_name' => $validated['name'],
         ]);
 
+        // Mode generasi bertahap anti-timeout (Cloudflare 100s / LiteSpeed cPanel tanpa terminal)
+        if ($request->header('X-Async-Steps') === '1') {
+            try {
+                $generator->prepareWorkspace($project);
+
+                return response()->json([
+                    'status' => 'initialized',
+                    'project_id' => $project->id,
+                    'subdomain' => $project->subdomain,
+                    'step_url' => route('projects.generate_step', $project),
+                    'abort_url' => route('projects.abort_build', $project),
+                ]);
+            } catch (\Throwable $prepErr) {
+                \Illuminate\Support\Facades\Log::error('Project workspace initialization failed', [
+                    'project_id' => $project->id,
+                    'error' => $prepErr->getMessage(),
+                ]);
+                $generator->cleanupFailedProject($project);
+
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Gagal menyiapkan ruang kerja proyek. Silakan coba kembali.',
+                ], 500);
+            }
+        }
+
         // Rekayasa penuh oleh AI tanpa fallback website palsu; catat log teknis dan tampilkan pesan aman ke pengguna
         try {
             $genResult = $generator->generate($project);
@@ -217,10 +244,7 @@ class ProjectController extends Controller
                 'error' => $e->getMessage(),
             ]);
 
-            if (File::exists($project->absolute_storage_path)) {
-                File::deleteDirectory($project->absolute_storage_path);
-            }
-            $project->delete();
+            $generator->cleanupFailedProject($project);
 
             $userMessage = 'Layanan AI sedang sibuk atau mengalami gangguan sementara saat ini. Silakan coba kembali beberapa saat lagi.';
 
@@ -260,6 +284,161 @@ class ProjectController extends Controller
         }
 
         return redirect()->route('workspace.show', $project->subdomain)->with('message', "Proyek {$project->name} berhasil direkayasa secara penuh dan ruang kerja langsung aktif.");
+    }
+
+    /**
+     * Menjalankan 1 putaran generasi AI bertahap dengan streaming heartbeat NDJSON
+     * agar kebal terhadap batas 100 detik Cloudflare (HTTP 524) & LiteSpeed cPanel tanpa terminal.
+     */
+    public function generateStep(Request $request, Project $project, ProjectGeneratorService $generator): JsonResponse|StreamedResponse
+    {
+        if ($request->user()->id !== $project->user_id && !$request->user()->isAdmin()) {
+            abort(403);
+        }
+
+        @set_time_limit(0);
+        @ini_set('max_execution_time', '0');
+        @ini_set('memory_limit', '512M');
+
+        $requestHost = $request->getHost();
+
+        $runStep = function (?callable $onHeartbeat = null) use ($project, $generator, $requestHost): array {
+            if ($project->status === 'active') {
+                $liveUrl = app(\App\Services\Hosting\SubdomainProvisioner::class)->getProjectLiveUrl($project, $requestHost);
+                return [
+                    'http_status' => 200,
+                    'payload' => [
+                        'status' => 'completed',
+                        'message' => "Proyek {$project->name} siap digunakan.",
+                        'project' => $project,
+                        'live_url' => $liveUrl,
+                        'redirect_url' => route('workspace.show', $project->subdomain),
+                    ],
+                ];
+            }
+
+            try {
+                $stepResult = $generator->runGenerationStep($project, $onHeartbeat);
+            } catch (\Throwable $e) {
+                \Illuminate\Support\Facades\Log::error('Project generation step exception', [
+                    'project_id' => $project->id,
+                    'subdomain' => $project->subdomain,
+                    'error' => $e->getMessage(),
+                ]);
+                $generator->cleanupFailedProject($project);
+
+                return [
+                    'http_status' => 503,
+                    'payload' => [
+                        'status' => 'failed',
+                        'message' => 'Layanan AI sedang sibuk atau mengalami gangguan sementara saat ini. Silakan coba kembali beberapa saat lagi.',
+                    ],
+                ];
+            }
+
+            if (($stepResult['status'] ?? '') === 'failed') {
+                $generator->cleanupFailedProject($project);
+
+                return [
+                    'http_status' => 503,
+                    'payload' => [
+                        'status' => 'failed',
+                        'message' => $stepResult['message'] ?? 'Layanan AI sedang sibuk atau mengalami gangguan sementara saat ini. Silakan coba kembali beberapa saat lagi.',
+                    ],
+                ];
+            }
+
+            if (($stepResult['status'] ?? '') === 'completed') {
+                $subdomainProvision = ['status' => 'skipped'];
+                try {
+                    $subdomainProvision = app(\App\Services\Hosting\SubdomainProvisioner::class)->provisionSubdomain($project);
+                } catch (\Throwable $subErr) {
+                    \Illuminate\Support\Facades\Log::warning('Provisioning subdomain cPanel gagal (non-blocking).', [
+                        'project_id' => $project->id,
+                        'subdomain' => $project->subdomain,
+                        'error' => $subErr->getMessage(),
+                    ]);
+                }
+
+                $liveUrl = app(\App\Services\Hosting\SubdomainProvisioner::class)->getProjectLiveUrl($project, $requestHost);
+
+                return [
+                    'http_status' => 200,
+                    'payload' => [
+                        'status' => 'completed',
+                        'message' => "Proyek {$project->name} dengan stack " . strtoupper($project->tech_stack) . " berhasil direkayasa.",
+                        'project' => $project->fresh(),
+                        'live_url' => $liveUrl,
+                        'subdomain_provision' => $subdomainProvision,
+                        'redirect_url' => route('workspace.show', $project->subdomain),
+                        'generation_details' => $stepResult,
+                    ],
+                ];
+            }
+
+            return [
+                'http_status' => 200,
+                'payload' => $stepResult,
+            ];
+        };
+
+        if ($request->header('X-Stream-Progress') === '1') {
+            return response()->stream(function () use ($runStep, $project) {
+                @ini_set('output_buffering', 'off');
+                @ini_set('zlib.output_compression', '0');
+
+                $startedAt = microtime(true);
+                $emit = static function (array $frame): void {
+                    echo json_encode($frame, JSON_UNESCAPED_UNICODE) . "\n";
+                    if (ob_get_level() > 0) {
+                        @ob_flush();
+                    }
+                    @flush();
+                };
+
+                $emit([
+                    'type' => 'start',
+                    'project_id' => $project->id,
+                    'elapsed' => 0,
+                ]);
+
+                $onHeartbeat = static function () use ($emit, $startedAt): void {
+                    $emit([
+                        'type' => 'heartbeat',
+                        'elapsed' => (int) round(microtime(true) - $startedAt),
+                    ]);
+                };
+
+                $outcome = $runStep($onHeartbeat);
+
+                $emit([
+                    'type' => 'result',
+                    'http_status' => $outcome['http_status'],
+                    'data' => $outcome['payload'],
+                ]);
+            }, 200, [
+                'Content-Type' => 'application/x-ndjson; charset=UTF-8',
+                'Cache-Control' => 'no-cache, no-store, must-revalidate',
+                'X-Accel-Buffering' => 'no',
+            ]);
+        }
+
+        $outcome = $runStep(null);
+
+        return response()->json($outcome['payload'], $outcome['http_status']);
+    }
+
+    public function abortBuild(Request $request, Project $project, ProjectGeneratorService $generator): JsonResponse
+    {
+        if ($request->user()->id !== $project->user_id && !$request->user()->isAdmin()) {
+            abort(403);
+        }
+
+        if ($project->status === 'building') {
+            $generator->cleanupFailedProject($project);
+        }
+
+        return response()->json(['status' => 'aborted']);
     }
 
     public function destroy(Request $request, Project $project): RedirectResponse

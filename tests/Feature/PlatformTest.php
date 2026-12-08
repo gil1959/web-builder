@@ -2926,4 +2926,155 @@ PHP;
             app(\App\Services\SiteSettingService::class)->clearCache();
         }
     }
+
+    public function test_async_step_by_step_generation_completes_across_multiple_rounds_without_fallback(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro', 'ai_credits' => 50000]);
+        $subdomain = 'tstep' . substr(uniqid(), -6);
+
+        $mockRouter = \Mockery::mock(\App\Services\Ai\MultiAiRouterService::class);
+        $mockRouter->shouldReceive('chatWithFailover')->once()->andReturn([
+            'provider_id' => 11,
+            'provider_used' => 'Mock BandelAI',
+            'model_used' => 'deepseek-v4-pro',
+            'usage' => ['total_tokens' => 800],
+            'message' => [
+                'role' => 'assistant',
+                'content' => 'Menyiapkan database terlebih dahulu.',
+                'tool_calls' => [
+                    [
+                        'id' => 'call_step_1',
+                        'type' => 'function',
+                        'function' => [
+                            'name' => 'write_file',
+                            'arguments' => json_encode([
+                                'relative_path' => 'includes/db.php',
+                                'content' => '<?php $pdo = new PDO("sqlite:" . __DIR__ . "/../database/database.sqlite"); $pdo->exec("CREATE TABLE IF NOT EXISTS rooms (id INTEGER PRIMARY KEY, name TEXT)");',
+                            ]),
+                        ],
+                    ],
+                ],
+            ],
+        ]);
+
+        $mockRouter->shouldReceive('chatWithToolResults')->once()->andReturn([
+            'provider_id' => 11,
+            'provider_used' => 'Mock BandelAI',
+            'model_used' => 'deepseek-v4-pro',
+            'usage' => ['total_tokens' => 1200],
+            'message' => [
+                'role' => 'assistant',
+                'content' => 'Seluruh lapisan full-stack telah selesai dibangun.',
+                'tool_calls' => [
+                    [
+                        'id' => 'call_step_2a',
+                        'type' => 'function',
+                        'function' => [
+                            'name' => 'write_file',
+                            'arguments' => json_encode([
+                                'relative_path' => 'public/api.php',
+                                'content' => '<?php require_once __DIR__ . "/../includes/db.php"; header("Content-Type: application/json"); echo json_encode(["status" => "ok", "rooms" => []]);',
+                            ]),
+                        ],
+                    ],
+                    [
+                        'id' => 'call_step_2b',
+                        'type' => 'function',
+                        'function' => [
+                            'name' => 'write_file',
+                            'arguments' => json_encode([
+                                'relative_path' => 'public/index.php',
+                                'content' => '<?php require_once __DIR__ . "/../includes/db.php"; ?><!doctype html><html lang="id"><head><meta charset="utf-8"><title>Kos Modern</title></head><body><header><nav>Kos Modern</nav></header><main><section><h1>Hunian Kos Modern Strategis</h1><p>Daftar kamar lengkap dengan fasilitas Wi-Fi cepat dan keamanan 24 jam penuh.</p></section></main><footer><p>Hak Cipta 2026 Kos Modern</p></footer></body></html>',
+                            ]),
+                        ],
+                    ],
+                ],
+            ],
+        ]);
+        $this->app->instance(\App\Services\Ai\MultiAiRouterService::class, $mockRouter);
+
+        try {
+            // Tahap 1: Inisialisasi proyek cepat (< 1 detik)
+            $initRes = $this->actingAs($user)
+                ->withHeaders(['X-Async-Steps' => '1'])
+                ->postJson('/projects', [
+                    'name' => 'Kos Step Test',
+                    'subdomain' => $subdomain,
+                    'description' => 'Web kos lengkap dengan katalog kamar dan API SQLite.',
+                    'tech_stack' => 'laravel',
+                ]);
+
+            $initRes->assertStatus(200);
+            $initRes->assertJsonPath('status', 'initialized');
+            $projectId = $initRes->json('project_id');
+            $this->assertNotEmpty($projectId);
+
+            // Putaran 1: AI baru menulis includes/db.php -> status in_progress
+            $step1 = $this->actingAs($user)->postJson("/projects/{$projectId}/generate-step");
+            $step1->assertStatus(200);
+            $step1->assertJsonPath('status', 'in_progress');
+            $this->assertEquals(1, $step1->json('round'));
+
+            // Putaran 2: AI melengkapi public/api.php & public/index.php -> status completed
+            $step2 = $this->actingAs($user)->postJson("/projects/{$projectId}/generate-step");
+            $step2->assertStatus(200);
+            $step2->assertJsonPath('status', 'completed');
+            $this->assertStringContainsString("/workspace/{$subdomain}", (string) $step2->json('redirect_url'));
+
+            $project = Project::find($projectId);
+            $this->assertNotNull($project);
+            $this->assertEquals('active', $project->status);
+            $this->assertFalse(\Illuminate\Support\Facades\File::exists($project->absolute_storage_path . '/.generation_state.json'));
+            $this->assertTrue(\Illuminate\Support\Facades\File::exists($project->absolute_storage_path . '/public/index.php'));
+            $this->assertTrue(\Illuminate\Support\Facades\File::exists($project->absolute_storage_path . '/public/api.php'));
+        } finally {
+            $p = Project::where('subdomain', $subdomain)->first();
+            if ($p) {
+                \Illuminate\Support\Facades\File::deleteDirectory($p->absolute_storage_path);
+                $p->delete();
+            }
+        }
+    }
+
+    public function test_streaming_chat_and_litespeed_htaccess_prevent_timeout_cutoffs(): void
+    {
+        $htaccess = (string) \Illuminate\Support\Facades\File::get(public_path('.htaccess'));
+        $this->assertStringContainsString('E=noabort:1', $htaccess);
+        $this->assertStringContainsString('E=noconntimeout:1', $htaccess);
+        $this->assertStringContainsString('E=no-gzip:1', $htaccess);
+
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro', 'ai_credits' => 30000]);
+        $project = Project::where('user_id', $user->id)->first();
+
+        $mockRouter = \Mockery::mock(\App\Services\Ai\MultiAiRouterService::class);
+        $mockRouter->shouldReceive('chatWithFailover')->once()->andReturn([
+            'provider_id' => 11,
+            'provider_used' => 'Mock Stream AI',
+            'model_used' => 'deepseek-v4-pro',
+            'usage' => ['total_tokens' => 400],
+            'message' => [
+                'role' => 'assistant',
+                'content' => 'Ini penjelasan langsung melalui NDJSON stream tanpa emoji.',
+            ],
+        ]);
+        $this->app->instance(\App\Services\Ai\MultiAiRouterService::class, $mockRouter);
+
+        $res = $this->actingAs($user)
+            ->withHeaders(['X-Stream-Progress' => '1'])
+            ->post("/workspace/{$project->subdomain}/chat", [
+                'prompt' => 'Jelaskan struktur website ini',
+            ]);
+
+        $res->assertStatus(200);
+        $streamText = $res->streamedContent();
+        $lines = array_values(array_filter(array_map('trim', explode("\n", $streamText))));
+        $this->assertGreaterThanOrEqual(2, count($lines));
+
+        $lastFrame = json_decode(end($lines), true);
+        $this->assertEquals('result', $lastFrame['type'] ?? null);
+        $this->assertEquals('success', $lastFrame['data']['status'] ?? null);
+        $this->assertStringContainsString('NDJSON stream', $lastFrame['data']['reply'] ?? '');
+    }
 }

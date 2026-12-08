@@ -167,12 +167,93 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
         setCurrentStep(4);
     };
 
-    // Eksekusi Pembangkitan AI Satu Klik (One-Click Generation)
+    // Pembaca stream NDJSON untuk satu putaran generasi AI (anti-timeout Cloudflare 524)
+    const executeGenerationStepStream = async (stepUrl, onFrame) => {
+        const res = await fetch(stepUrl, {
+            method: 'POST',
+            headers: {
+                'X-CSRF-TOKEN': getCsrfToken(),
+                'X-Requested-With': 'XMLHttpRequest',
+                'X-Stream-Progress': '1',
+                'Accept': 'application/x-ndjson, application/json',
+            },
+            credentials: 'same-origin',
+        });
+
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+
+        // Jika server atau proxy mengembalikan JSON biasa (error validasi / 503 / non-stream)
+        if (contentType.includes('application/json')) {
+            const data = await res.json();
+            return { httpStatus: res.status, data };
+        }
+
+        // Jika proxy mengembalikan halaman HTML error (mis. 502/524/500)
+        if (!res.ok && !contentType.includes('ndjson')) {
+            return { httpStatus: res.status, data: null };
+        }
+
+        if (!res.body) {
+            const rawText = await res.text();
+            const lines = rawText.split('\n').map((l) => l.trim()).filter(Boolean);
+            let finalResult = null;
+            for (const line of lines) {
+                try {
+                    const frame = JSON.parse(line);
+                    if (onFrame) onFrame(frame);
+                    if (frame.type === 'result') {
+                        finalResult = { httpStatus: frame.http_status || res.status, data: frame.data };
+                    }
+                } catch {}
+            }
+            return finalResult || { httpStatus: res.status, data: null };
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let finalResult = null;
+
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+
+            const lines = buffer.split('\n');
+            buffer = lines.pop() || '';
+
+            for (const rawLine of lines) {
+                const trimmed = rawLine.trim();
+                if (!trimmed) continue;
+                try {
+                    const frame = JSON.parse(trimmed);
+                    if (onFrame) onFrame(frame);
+                    if (frame.type === 'result') {
+                        finalResult = { httpStatus: frame.http_status || res.status, data: frame.data };
+                    }
+                } catch {}
+            }
+        }
+
+        if (buffer.trim()) {
+            try {
+                const frame = JSON.parse(buffer.trim());
+                if (onFrame) onFrame(frame);
+                if (frame.type === 'result') {
+                    finalResult = { httpStatus: frame.http_status || res.status, data: frame.data };
+                }
+            } catch {}
+        }
+
+        return finalResult || { httpStatus: res.status, data: null };
+    };
+
+    // Eksekusi Pembangkitan AI Satu Klik (Bertahap + Streaming Heartbeat, Anti-Timeout cPanel & Cloudflare)
     const handleStartGeneration = async () => {
         setIsGenerating(true);
         setErrorMsg(null);
-        setGenerationProgress(10);
-        setCurrentTaskLabel('Menginisialisasi parameter dan membaca dokumen PRD...');
+        setGenerationProgress(8);
+        setCurrentTaskLabel('Menginisialisasi ruang kerja dan membaca seluruh dokumen PRD...');
 
         const formData = new FormData();
         formData.append('name', name);
@@ -208,63 +289,150 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
             formData.append('_token', token);
         }
 
-        // Indikator Progres Pembuatan AI Tanpa Batas Timeout Sisi Klien
-        const timer1 = setTimeout(() => {
-            setGenerationProgress(35);
-            setCurrentTaskLabel(`Mengirimkan PRD & desain ke model AI (${selectedStack.toUpperCase()})...`);
-        }, 1200);
-
-        const timer2 = setTimeout(() => {
-            setGenerationProgress(65);
-            setCurrentTaskLabel('AI sedang menyusun struktur halaman lengkap, backend API, basis data SQLite, dan aset web...');
-        }, 4000);
-
-        const timer3 = setTimeout(() => {
-            setGenerationProgress(85);
-            setCurrentTaskLabel('Memverifikasi sintaks PHP, kesesuaian PRD, dan responsivitas halaman (mohon tunggu)...');
-        }, 10000);
+        let abortUrl = null;
 
         try {
-            const res = await axios.post('/projects', formData, {
+            // Tahap 1: Inisialisasi proyek & unggah PRD (< 1 detik)
+            const initRes = await axios.post('/projects', formData, {
                 headers: {
                     'Content-Type': 'multipart/form-data',
                     'X-CSRF-TOKEN': getCsrfToken(),
                     'X-Requested-With': 'XMLHttpRequest',
+                    'X-Async-Steps': '1',
                     'Accept': 'application/json',
                 },
                 withCredentials: true,
                 timeout: 0,
             });
 
-            clearTimeout(timer1);
-            clearTimeout(timer2);
-            clearTimeout(timer3);
+            // Jika server langsung mengembalikan hasil sinkron (kompatibilitas)
+            if (initRes.data?.status === 'success') {
+                setGenerationProgress(100);
+                setCurrentTaskLabel('Aplikasi web berhasil direkayasa oleh AI! Mengalihkan ke studio ruang kerja...');
+                setTimeout(() => {
+                    window.location.href = initRes.data.redirect_url || '/dashboard';
+                }, 800);
+                return;
+            }
 
+            const stepUrl = initRes.data?.step_url;
+            abortUrl = initRes.data?.abort_url || null;
+            if (!stepUrl) {
+                throw new Error('Server tidak mengembalikan alamat langkah generasi AI.');
+            }
+
+            setGenerationProgress(18);
+            setCurrentTaskLabel(`Mengirimkan PRD & desain ke model AI (${selectedStack.toUpperCase()})...`);
+
+            // Tahap 2: Jalankan putaran generasi AI bertahap sampai 100% selesai tanpa batas waktu kaku
+            let completedData = null;
+            let currentBaseLabel = `AI sedang menyusun struktur full-stack, basis data SQLite, API, dan halaman PRD (${selectedStack.toUpperCase()})...`;
+            let stepIndex = 0;
+            const maxSafetySteps = 60;
+
+            while (stepIndex < maxSafetySteps) {
+                stepIndex++;
+                let stepOutcome = null;
+                let transientRetries = 0;
+
+                while (transientRetries <= 2) {
+                    try {
+                        stepOutcome = await executeGenerationStepStream(stepUrl, (frame) => {
+                            if (frame.type === 'heartbeat' && typeof frame.elapsed === 'number') {
+                                setCurrentTaskLabel(`${currentBaseLabel} (${frame.elapsed} detik)`);
+                            }
+                        });
+
+                        if (stepOutcome?.data) {
+                            break;
+                        }
+
+                        // Jika respons kosong / putus jaringan sesaat (mis. 502/524), coba ulang putaran dari state tersimpan
+                        transientRetries++;
+                        if (transientRetries <= 2) {
+                            setCurrentTaskLabel('Menyambung ulang putaran generasi AI dari progres terakhir...');
+                            await new Promise((r) => setTimeout(r, 1500));
+                        }
+                    } catch (streamErr) {
+                        transientRetries++;
+                        if (transientRetries > 2) {
+                            throw streamErr;
+                        }
+                        setCurrentTaskLabel('Koneksi terganggu sesaat, melanjutkan putaran generasi AI...');
+                        await new Promise((r) => setTimeout(r, 1500));
+                    }
+                }
+
+                const stepData = stepOutcome?.data;
+                if (!stepData) {
+                    throw new Error('Koneksi ke server terputus saat AI sedang membangun aplikasi. Silakan coba kembali.');
+                }
+
+                if (stepData.status === 'completed') {
+                    completedData = stepData;
+                    break;
+                }
+
+                if (stepData.status === 'failed' || stepData.status === 'error') {
+                    abortUrl = null; // Sudah dibersihkan oleh backend
+                    setIsGenerating(false);
+                    setErrorMsg(stepData.message || 'Layanan AI sedang sibuk atau mengalami gangguan sementara saat ini. Silakan coba kembali beberapa saat lagi.');
+                    return;
+                }
+
+                // status === 'in_progress'
+                const roundNum = stepData.round || stepIndex;
+                const writtenCount = Array.isArray(stepData.files_written) ? stepData.files_written.length : 0;
+                const computedPct = Math.min(92, 22 + roundNum * 12 + writtenCount * 3);
+                setGenerationProgress(computedPct);
+                currentBaseLabel = stepData.progress_label || `Putaran ${roundNum}: AI sedang membangun & memverifikasi berkas full-stack...`;
+                setCurrentTaskLabel(currentBaseLabel);
+            }
+
+            if (!completedData) {
+                throw new Error('Proses generasi AI melebihi batas langkah aman. Silakan coba kembali.');
+            }
+
+            abortUrl = null;
             setGenerationProgress(100);
-            setCurrentTaskLabel('Aplikasi web berhasil direkayasa oleh AI! Mengalihkan ke studio ruang kerja...');
+            setCurrentTaskLabel('Aplikasi web berhasil direkayasa penuh oleh AI! Mengalihkan ke studio ruang kerja...');
 
             setTimeout(() => {
-                if (res.data?.redirect_url) {
-                    window.location.href = res.data.redirect_url;
+                if (completedData.redirect_url) {
+                    window.location.href = completedData.redirect_url;
                 } else {
                     router.visit('/dashboard');
                 }
-            }, 1000);
+            }, 900);
         } catch (err) {
-            clearTimeout(timer1);
-            clearTimeout(timer2);
-            clearTimeout(timer3);
+            // Bersihkan proyek berstatus building jika gagal di sisi klien
+            if (abortUrl) {
+                try {
+                    await fetch(abortUrl, {
+                        method: 'DELETE',
+                        headers: {
+                            'X-CSRF-TOKEN': getCsrfToken(),
+                            'X-Requested-With': 'XMLHttpRequest',
+                            'Accept': 'application/json',
+                        },
+                        credentials: 'same-origin',
+                    });
+                } catch {}
+            }
+
             setIsGenerating(false);
 
             let msg = '';
             if (typeof navigator !== 'undefined' && navigator.onLine === false) {
                 msg = 'Koneksi internet Anda sedang bermasalah atau terputus. Silakan periksa koneksi internet Anda lalu coba kembali.';
-            } else if (!err.response || err.code === 'ERR_NETWORK') {
-                msg = 'Koneksi internet Anda sedang bermasalah atau terputus. Silakan periksa koneksi internet Anda lalu coba kembali.';
-            } else if (err.response?.status >= 500) {
-                msg = err.response?.data?.message || 'Layanan web sedang mengalami gangguan sementara saat ini. Silakan coba kembali beberapa saat lagi.';
+            } else if (err?.response?.data?.message) {
+                msg = err.response.data.message;
+            } else if (err?.response?.status >= 500) {
+                msg = 'Layanan web sedang mengalami gangguan sementara saat ini. Silakan coba kembali beberapa saat lagi.';
+            } else if (err?.message && !String(err.message).includes('Network Error')) {
+                msg = err.message;
             } else {
-                msg = err.response?.data?.message || 'Layanan web sedang sibuk atau mengalami gangguan sementara saat ini. Silakan coba kembali beberapa saat lagi.';
+                msg = 'Koneksi internet Anda sedang bermasalah atau terputus. Silakan periksa koneksi internet Anda lalu coba kembali.';
             }
             setErrorMsg(msg);
         }

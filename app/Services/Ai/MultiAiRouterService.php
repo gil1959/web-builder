@@ -16,7 +16,8 @@ class MultiAiRouterService
         array $tools = [],
         string $systemPrompt = '',
         array $attachments = [],
-        array $excludedModels = []
+        array $excludedModels = [],
+        ?callable $onHeartbeat = null
     ): array {
         @set_time_limit(0);
         @ini_set('max_execution_time', '0');
@@ -77,7 +78,10 @@ class MultiAiRouterService
                                 $currentModel,
                                 $formattedMessages,
                                 $tools,
-                                $attachments
+                                $attachments,
+                                [],
+                                [],
+                                $onHeartbeat
                             );
 
                             if ($anthropicResult['ok']) {
@@ -108,7 +112,8 @@ class MultiAiRouterService
                                 $currentModel,
                                 $formattedMessages,
                                 $tools,
-                                $attachments
+                                $attachments,
+                                $onHeartbeat
                             );
 
                             if ($nativeResult['ok']) {
@@ -146,7 +151,8 @@ class MultiAiRouterService
                                 $currentModel,
                                 $formattedMessages,
                                 $tools,
-                                $systemPrompt
+                                $systemPrompt,
+                                $onHeartbeat
                             );
                             if ($respResult['ok']) {
                                 return $respResult['result'];
@@ -169,13 +175,8 @@ class MultiAiRouterService
                             $endpoint .= (str_contains($endpoint, '?') ? '&' : '?') . 'key=' . urlencode($apiKey);
                         }
 
-                        $requestHttp = Http::withoutVerifying()
-                            ->withOptions([
-                                'force_ip_resolve' => 'v4',
-                                'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
-                            ])
-                            ->withToken($apiKey)
-                            ->timeout(600);
+                        $requestHttp = $this->buildAiHttpClient($onHeartbeat)
+                            ->withToken($apiKey);
 
                         if ($isGemini) {
                             $requestHttp = $requestHttp->withHeaders(['x-goog-api-key' => $apiKey]);
@@ -198,7 +199,8 @@ class MultiAiRouterService
                                 $currentModel,
                                 $formattedMessages,
                                 $tools,
-                                $systemPrompt
+                                $systemPrompt,
+                                $onHeartbeat
                             );
                             if ($respResult['ok']) {
                                 return $respResult['result'];
@@ -283,7 +285,11 @@ class MultiAiRouterService
         string $systemPrompt,
         array $pendingToolCalls,
         array $toolResults,
-        array $attachments = []
+        array $attachments = [],
+        array $excludedModels = [],
+        ?int $preferredProviderId = null,
+        ?string $preferredModel = null,
+        ?callable $onHeartbeat = null
     ): array {
         @set_time_limit(0);
         @ini_set('max_execution_time', '0');
@@ -291,7 +297,12 @@ class MultiAiRouterService
         $providers = $this->getOrderedCandidateProviders();
 
         if ($providers->isEmpty()) {
-            throw new Exception('Layanan AI sedang tidak tersedia untuk sementara waktu. Silakan coba kembali beberapa saat lagi.');
+            throw new Exception('Layanan AI sedang tidak tersedia untuk sementara waktu. Silakan periksa konfigurasi Provider AI di panel Admin.');
+        }
+
+        // Prioritaskan provider & model yang berhasil pada putaran sebelumnya agar konteks tool tetap konsisten
+        if ($preferredProviderId !== null) {
+            $providers = $providers->sortByDesc(fn (AiProvider $p) => $p->id === $preferredProviderId ? 1 : 0)->values();
         }
 
         $attemptErrors = [];
@@ -314,7 +325,14 @@ class MultiAiRouterService
                     $models = [(string) $provider->model_id];
                 }
 
+                if ($preferredProviderId === $provider->id && $preferredModel !== null && $preferredModel !== '' && in_array($preferredModel, $models, true)) {
+                    $models = array_values(array_unique(array_merge([$preferredModel], $models)));
+                }
+
                 foreach ($models as $currentModel) {
+                    if ($this->isModelExcluded($provider->id, $currentModel, $excludedModels)) {
+                        continue;
+                    }
                     try {
                         if ($isAnthropic) {
                             $msgWithSystem = $messages;
@@ -329,7 +347,8 @@ class MultiAiRouterService
                                 $tools,
                                 $attachments,
                                 $sanitizedPendingCalls,
-                                $toolResults
+                                $toolResults,
+                                $onHeartbeat
                             );
                             if ($anthropicResult['ok']) {
                                 return $anthropicResult['result'];
@@ -426,10 +445,10 @@ class MultiAiRouterService
                                 }
                             }
 
-                            $geminiReq = Http::withoutVerifying()
-                                ->withHeaders(['x-goog-api-key' => $apiKey])
-                                ->withOptions(['force_ip_resolve' => 'v4', 'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4, CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1]])
-                                ->timeout(600);
+                            $geminiReq = $this->buildAiHttpClient($onHeartbeat, [
+                                    CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
+                                ])
+                                ->withHeaders(['x-goog-api-key' => $apiKey]);
 
                             $response = $geminiReq->post($nativeEndpoint, $geminiPayload);
 
@@ -481,7 +500,8 @@ class MultiAiRouterService
                                 $currentModel,
                                 $openaiMessages,
                                 $tools,
-                                $systemPrompt
+                                $systemPrompt,
+                                $onHeartbeat
                             );
                             if ($respResult['ok']) {
                                 return $respResult['result'];
@@ -502,10 +522,8 @@ class MultiAiRouterService
                             $endpoint .= (str_contains($endpoint, '?') ? '&' : '?') . 'key=' . urlencode($apiKey);
                         }
 
-                        $requestHttp = Http::withoutVerifying()
-                            ->withOptions(['force_ip_resolve' => 'v4', 'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4]])
-                            ->withToken($apiKey)
-                            ->timeout(600);
+                        $requestHttp = $this->buildAiHttpClient($onHeartbeat)
+                            ->withToken($apiKey);
 
                         if ($isGemini) {
                             $requestHttp = $requestHttp->withHeaders(['x-goog-api-key' => $apiKey]);
@@ -527,7 +545,8 @@ class MultiAiRouterService
                                 $currentModel,
                                 $openaiMessages,
                                 $tools,
-                                $systemPrompt
+                                $systemPrompt,
+                                $onHeartbeat
                             );
                             if ($respResult['ok']) {
                                 return $respResult['result'];
@@ -582,7 +601,8 @@ class MultiAiRouterService
         string $currentModel,
         array $formattedMessages,
         array $tools,
-        array $attachments
+        array $attachments,
+        ?callable $onHeartbeat = null
     ): array {
         try {
             $nativeEndpoint = "https://generativelanguage.googleapis.com/v1beta/models/{$currentModel}:generateContent?key=" . urlencode($apiKey);
@@ -638,16 +658,10 @@ class MultiAiRouterService
                 }
             }
 
-            $geminiReq = Http::withoutVerifying()
-                ->withHeaders(['x-goog-api-key' => $apiKey])
-                ->withOptions([
-                    'force_ip_resolve' => 'v4',
-                    'curl' => [
-                        CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,
-                        CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
-                    ],
+            $geminiReq = $this->buildAiHttpClient($onHeartbeat, [
+                    CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
                 ])
-                ->timeout(600);
+                ->withHeaders(['x-goog-api-key' => $apiKey]);
 
             $response = $geminiReq->post($nativeEndpoint, $geminiPayload);
 
@@ -784,7 +798,8 @@ class MultiAiRouterService
         array $tools = [],
         array $attachments = [],
         array $pendingToolCalls = [],
-        array $toolResults = []
+        array $toolResults = [],
+        ?callable $onHeartbeat = null
     ): array {
         try {
             $systemText = '';
@@ -868,17 +883,12 @@ class MultiAiRouterService
                 }, $tools);
             }
 
-            $http = Http::withoutVerifying()
+            $http = $this->buildAiHttpClient($onHeartbeat)
                 ->withHeaders([
                     'x-api-key' => $apiKey,
                     'anthropic-version' => '2023-06-01',
                     'Content-Type' => 'application/json',
-                ])
-                ->withOptions([
-                    'force_ip_resolve' => 'v4',
-                    'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
-                ])
-                ->timeout(600);
+                ]);
 
             $response = $http->post($endpoint, $payload);
 
@@ -996,7 +1006,8 @@ class MultiAiRouterService
         string $model,
         array $messages,
         array $tools = [],
-        string $systemPrompt = ''
+        string $systemPrompt = '',
+        ?callable $onHeartbeat = null
     ): array {
         $inputItems = [];
         $resolvedInstructions = trim($systemPrompt);
@@ -1055,13 +1066,8 @@ class MultiAiRouterService
         }
 
         $endpoint = rtrim($normalizedBase, '/') . '/responses';
-        $response = Http::withoutVerifying()
-            ->withOptions([
-                'force_ip_resolve' => 'v4',
-                'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
-            ])
+        $response = $this->buildAiHttpClient($onHeartbeat)
             ->withToken($apiKey)
-            ->timeout(600)
             ->post($endpoint, $payload);
 
         if (!$response->successful()) {
@@ -1150,6 +1156,44 @@ class MultiAiRouterService
             'status' => 0,
             'message' => trim($e->getMessage()),
         ];
+    }
+
+    /**
+     * Membangun HTTP client tanpa batas timeout generasi (timeout=0) dengan connectTimeout 30 detik
+     * serta dukungan heartbeat cURL berkala agar proxy Cloudflare (batas idle 100s) tidak memutus koneksi.
+     */
+    private function buildAiHttpClient(?callable $onHeartbeat = null, array $extraCurl = [])
+    {
+        $curlOpts = array_replace([
+            CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,
+            CURLOPT_CONNECTTIMEOUT => 30,
+            CURLOPT_TIMEOUT => 0,
+        ], $extraCurl);
+
+        if ($onHeartbeat !== null) {
+            $lastBeat = microtime(true);
+            $curlOpts[CURLOPT_NOPROGRESS] = false;
+            $curlOpts[CURLOPT_PROGRESSFUNCTION] = static function () use ($onHeartbeat, &$lastBeat): int {
+                $now = microtime(true);
+                if (($now - $lastBeat) >= 8.0) {
+                    $lastBeat = $now;
+                    try {
+                        $onHeartbeat();
+                    } catch (\Throwable $e) {
+                        // Abaikan error heartbeat agar request cURL tetap berjalan
+                    }
+                }
+                return 0;
+            };
+        }
+
+        return Http::withoutVerifying()
+            ->connectTimeout(30)
+            ->timeout(0)
+            ->withOptions([
+                'force_ip_resolve' => 'v4',
+                'curl' => $curlOpts,
+            ]);
     }
 
     private function formatExhaustedErrorMessage(array $attemptErrors): string

@@ -55,6 +55,7 @@ export default function Builder({
     const [messages, setMessages] = useState(initialMessages);
     const [prompt, setPrompt] = useState('');
     const [isStreaming, setIsStreaming] = useState(false);
+    const [streamingStatus, setStreamingStatus] = useState('Sedang merekayasa kode aplikasi web Anda...');
     const [previewKey, setPreviewKey] = useState(1);
     const [activeTab, setActiveTab] = useState('preview'); // 'preview' | 'code' | 'history'
     const [currentCredits, setCurrentCredits] = useState(user?.ai_credits ?? 0);
@@ -282,6 +283,7 @@ export default function Builder({
         };
         setMessages((prev) => [...prev, userMsg]);
         setIsStreaming(true);
+        setStreamingStatus('AI sedang menganalisis instruksi dan konteks proyek...');
 
         try {
             const formData = new FormData();
@@ -290,17 +292,71 @@ export default function Builder({
                 formData.append('files[]', item.file);
             });
 
-            const res = await axios.post(`/workspace/${project.subdomain}/chat`, formData, {
+            const response = await fetch(`/workspace/${project.subdomain}/chat`, {
+                method: 'POST',
                 headers: {
                     'X-CSRF-TOKEN': getCsrfToken(),
                     'X-Requested-With': 'XMLHttpRequest',
-                    'Content-Type': 'multipart/form-data',
+                    'X-Stream-Progress': '1',
+                    'Accept': 'application/x-ndjson, application/json',
                 },
-                withCredentials: true,
-                timeout: 0,
+                credentials: 'same-origin',
+                body: formData,
             });
 
-            const data = res.data;
+            const contentType = (response.headers.get('content-type') || '').toLowerCase();
+            let data = null;
+            let lastProgressBase = 'Sedang merekayasa kode aplikasi web Anda...';
+
+            if (contentType.includes('application/json')) {
+                data = await response.json();
+            } else if (response.body) {
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder();
+                let buffer = '';
+
+                while (true) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    buffer += decoder.decode(value, { stream: true });
+
+                    const lines = buffer.split('\n');
+                    buffer = lines.pop() || '';
+
+                    for (const rawLine of lines) {
+                        const trimmed = rawLine.trim();
+                        if (!trimmed) continue;
+                        try {
+                            const frame = JSON.parse(trimmed);
+                            if (frame.type === 'progress' && frame.message) {
+                                lastProgressBase = frame.message;
+                                setStreamingStatus(frame.message);
+                            } else if (frame.type === 'heartbeat' && typeof frame.elapsed === 'number') {
+                                setStreamingStatus(`${lastProgressBase} (${frame.elapsed} detik)`);
+                            } else if (frame.type === 'result') {
+                                data = frame.data;
+                            }
+                        } catch {}
+                    }
+                }
+
+                if (buffer.trim()) {
+                    try {
+                        const frame = JSON.parse(buffer.trim());
+                        if (frame.type === 'result') {
+                            data = frame.data;
+                        }
+                    } catch {}
+                }
+            }
+
+            if (!data) {
+                throw new Error(
+                    response.status >= 500
+                        ? 'Layanan web sedang mengalami gangguan sementara saat ini. Silakan coba kembali beberapa saat lagi.'
+                        : 'Koneksi ke server terputus saat AI memproses permintaan. Silakan kirim ulang pesan Anda.'
+                );
+            }
 
             if (data.status === 'success') {
                 const aiMsg = {
@@ -348,12 +404,12 @@ export default function Builder({
             let errMsg = '';
             if (typeof navigator !== 'undefined' && navigator.onLine === false) {
                 errMsg = 'Koneksi internet Anda sedang bermasalah atau terputus. Silakan periksa koneksi internet Anda lalu kirim ulang pesan Anda.';
-            } else if (!err.response || err.code === 'ERR_NETWORK') {
-                errMsg = 'Koneksi internet Anda sedang bermasalah atau terputus. Silakan periksa koneksi internet Anda lalu kirim ulang pesan Anda.';
-            } else if (err.response?.status >= 500) {
-                errMsg = err.response?.data?.message || 'Layanan web sedang mengalami gangguan sementara saat ini. Silakan coba kembali beberapa saat lagi.';
+            } else if (err?.response?.data?.message) {
+                errMsg = err.response.data.message;
+            } else if (err?.message && !String(err.message).includes('Failed to fetch') && !String(err.message).includes('Network Error')) {
+                errMsg = err.message;
             } else {
-                errMsg = err.response?.data?.message || 'Layanan web sedang mengalami gangguan sementara saat ini. Silakan coba kembali beberapa saat lagi.';
+                errMsg = 'Koneksi internet Anda sedang bermasalah atau terputus. Silakan periksa koneksi internet Anda lalu kirim ulang pesan Anda.';
             }
             const errorMsg = {
                 id: Date.now() + 1,
@@ -679,9 +735,9 @@ export default function Builder({
                         })}
 
                         {isStreaming && (
-                            <div className="flex items-center space-x-2 text-xs text-slate-600 bg-white p-3 rounded-[12px] border border-slate-200/90 w-fit shadow-soft">
-                                <Loader2 className="w-4 h-4 animate-spin text-honk-blue" />
-                                <span>Sedang merekayasa kode aplikasi web Anda...</span>
+                            <div className="flex items-center space-x-2 text-xs text-slate-600 bg-white p-3 rounded-[12px] border border-slate-200/90 w-fit max-w-full shadow-soft">
+                                <Loader2 className="w-4 h-4 animate-spin text-honk-blue shrink-0" />
+                                <span className="break-words">{streamingStatus}</span>
                             </div>
                         )}
 
