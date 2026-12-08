@@ -2796,7 +2796,7 @@ PHP;
                 return \Illuminate\Support\Facades\Http::response(['status' => 1, 'data' => []], 200);
             }
 
-            if (str_contains($request->url(), '/execute/SSL/start_autossl_check_for_one_user')) {
+            if (str_contains($request->url(), '/execute/SSL/start_autossl_check')) {
                 return \Illuminate\Support\Facades\Http::response(['status' => 1, 'data' => []], 200);
             }
 
@@ -2841,8 +2841,71 @@ PHP;
             $this->assertStringContainsString('/execute/SubDomain/addsubdomain', $joinedUrls);
             $this->assertStringContainsString("domain={$subdomain}", $joinedUrls);
             $this->assertStringContainsString('rootdomain=sividev.com', $joinedUrls);
-            $this->assertStringContainsString('/execute/SSL/start_autossl_check_for_one_user', $joinedUrls);
+            $this->assertStringContainsString('/execute/SSL/start_autossl_check', $joinedUrls);
             $this->assertStringContainsString('/execute/SubDomain/delsubdomain', $joinedUrls);
+        } finally {
+            \App\Models\SiteSetting::where('group', 'hosting_subdomain')->delete();
+            app(\App\Services\SiteSettingService::class)->clearCache();
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+        }
+    }
+
+    public function test_cpanel_api2_fallback_creates_subdomain_and_triggers_uapi_autossl(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $subdomain = 'tapi2' . substr(uniqid(), -5);
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Proyek API2 Fallback',
+            'subdomain' => $subdomain,
+            'description' => 'Uji fallback cPanel API 2 untuk cPanel Jupiter 138',
+            'tech_stack' => 'laravel',
+            'storage_path' => config('ai_agent.workspaces_root') . '/' . $subdomain,
+            'status' => 'active',
+        ]);
+
+        $capturedUrls = [];
+        \Illuminate\Support\Facades\Http::fake(function (\Illuminate\Http\Client\Request $request) use (&$capturedUrls) {
+            $capturedUrls[] = $request->url();
+            if (str_contains($request->url(), '/execute/SubDomain/addsubdomain')) {
+                return \Illuminate\Support\Facades\Http::response([
+                    'status' => 0,
+                    'errors' => ['Failed to load module SubDomain'],
+                ], 200);
+            }
+            if (str_contains($request->url(), '/json-api/cpanel')) {
+                return \Illuminate\Support\Facades\Http::response([
+                    'cpanelresult' => [
+                        'data' => [['result' => 1, 'reason' => 'Subdomain created']],
+                    ],
+                ], 200);
+            }
+            if (str_contains($request->url(), '/execute/SSL/start_autossl_check')) {
+                return \Illuminate\Support\Facades\Http::response(['status' => 1, 'data' => []], 200);
+            }
+            return \Illuminate\Support\Facades\Http::response([], 404);
+        });
+
+        try {
+            $provisioner = app(\App\Services\Hosting\SubdomainProvisioner::class);
+            $provisioner->saveConfig([
+                'mode' => 'subdomain_cpanel',
+                'root_domain' => 'app.sividev.com',
+                'cpanel_host' => '127.0.0.1',
+                'cpanel_port' => 2083,
+                'cpanel_username' => 'appsividev',
+                'cpanel_api_token' => 'tok-test-api2',
+                'cpanel_document_root' => 'public_html',
+            ]);
+
+            $res = $provisioner->provisionSubdomain($project, true);
+            $this->assertEquals('success', $res['status']);
+            $joined = implode("\n", $capturedUrls);
+            $this->assertStringContainsString('/json-api/cpanel', $joined);
+            $this->assertStringContainsString('cpanel_jsonapi_module=SubDomain', $joined);
+            $this->assertStringContainsString('cpanel_jsonapi_func=addsubdomain', $joined);
+            $this->assertStringContainsString('/execute/SSL/start_autossl_check', $joined);
         } finally {
             \App\Models\SiteSetting::where('group', 'hosting_subdomain')->delete();
             app(\App\Services\SiteSettingService::class)->clearCache();

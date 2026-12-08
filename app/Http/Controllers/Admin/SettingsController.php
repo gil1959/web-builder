@@ -673,9 +673,25 @@ class SettingsController extends Controller
 
         $summary = $provisioner->syncAllProjectsToCpanel();
 
+        $firstFailure = collect($summary['details'] ?? [])
+            ->first(fn ($d) => ($d['status'] ?? '') !== 'success');
+
+        if (($summary['failed'] ?? 0) > 0 && ($summary['synced'] ?? 0) === 0) {
+            $reason = $firstFailure['message'] ?? 'cPanel menolak pembuatan subdomain.';
+            return response()->json([
+                'status' => 'error',
+                'message' => "Sinkronisasi gagal ({$summary['failed']} proyek): {$reason}",
+                'summary' => $summary,
+            ], 422);
+        }
+
+        $extraNote = ($summary['failed'] ?? 0) > 0 && $firstFailure
+            ? ' Detail gagal: ' . ($firstFailure['subdomain'] ?? '') . ' — ' . ($firstFailure['message'] ?? '')
+            : '';
+
         return response()->json([
             'status' => 'success',
-            'message' => "Sinkronisasi selesai: {$summary['synced']} proyek aktif di cPanel (gagal: {$summary['failed']}). AutoSSL telah dipicu.",
+            'message' => "Sinkronisasi selesai: {$summary['synced']} proyek aktif di cPanel (gagal: {$summary['failed']}). AutoSSL telah dipicu.{$extraNote}",
             'summary' => $summary,
         ]);
     }

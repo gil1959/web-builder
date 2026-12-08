@@ -398,16 +398,49 @@ class SubdomainProvisioner
                 || str_contains(strtolower($errorsText), 'sudah ada');
 
             if (!$ok && !$alreadyExists) {
-                Log::warning('cPanel addsubdomain gagal', [
-                    'project_id' => $project->id,
-                    'subdomain' => $project->subdomain,
-                    'http' => $response->status(),
-                    'errors' => $errorsText,
-                ]);
-                return [
-                    'status' => 'error',
-                    'message' => $errorsText ?: "HTTP {$response->status()} saat membuat subdomain di cPanel.",
-                ];
+                // Fallback cPanel API 2 (wajib untuk cPanel 110+/138 Jupiter di mana modul UAPI SubDomain tidak tersedia)
+                $api2Endpoint = "https://{$cfg['cpanel_host']}:{$cfg['cpanel_port']}/json-api/cpanel";
+                $api2Resp = Http::withoutVerifying()
+                    ->withHeaders([
+                        'Authorization' => "cpanel {$cfg['cpanel_username']}:{$cfg['cpanel_api_token']}",
+                    ])
+                    ->withOptions([
+                        'force_ip_resolve' => 'v4',
+                        'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
+                    ])
+                    ->timeout(20)
+                    ->get($api2Endpoint, [
+                        'cpanel_jsonapi_user' => $cfg['cpanel_username'],
+                        'cpanel_jsonapi_apiversion' => 2,
+                        'cpanel_jsonapi_module' => 'SubDomain',
+                        'cpanel_jsonapi_func' => 'addsubdomain',
+                        'domain' => $project->subdomain,
+                        'rootdomain' => $cfg['root_domain'],
+                        'dir' => $cfg['cpanel_document_root'],
+                    ]);
+
+                $api2Json = $api2Resp->json() ?? [];
+                $api2ResultRow = $api2Json['cpanelresult']['data'][0] ?? [];
+                $api2Ok = $api2Resp->successful() && (int) ($api2ResultRow['result'] ?? 0) === 1;
+                $api2Err = trim((string) ($api2Json['cpanelresult']['error'] ?? ($api2ResultRow['reason'] ?? '')));
+                $api2Already = str_contains(strtolower($api2Err), 'already exists')
+                    || str_contains(strtolower($api2Err), 'sudah ada');
+
+                if (!$api2Ok && !$api2Already) {
+                    $combinedErr = $api2Err !== '' ? $api2Err : ($errorsText ?: "HTTP {$response->status()} saat membuat subdomain di cPanel.");
+                    Log::warning('cPanel addsubdomain gagal (UAPI & API2)', [
+                        'project_id' => $project->id,
+                        'subdomain' => $project->subdomain,
+                        'uapi_http' => $response->status(),
+                        'uapi_errors' => $errorsText,
+                        'api2_http' => $api2Resp->status(),
+                        'api2_error' => $api2Err,
+                    ]);
+                    return [
+                        'status' => 'error',
+                        'message' => $combinedErr,
+                    ];
+                }
             }
 
             if ($triggerAutoSsl) {
@@ -460,6 +493,29 @@ class SubdomainProvisioner
             $json = $response->json() ?? [];
             $ok = $response->successful() && (int) ($json['status'] ?? 0) === 1;
 
+            if (!$ok) {
+                $api2Endpoint = "https://{$cfg['cpanel_host']}:{$cfg['cpanel_port']}/json-api/cpanel";
+                $api2Resp = Http::withoutVerifying()
+                    ->withHeaders([
+                        'Authorization' => "cpanel {$cfg['cpanel_username']}:{$cfg['cpanel_api_token']}",
+                    ])
+                    ->withOptions([
+                        'force_ip_resolve' => 'v4',
+                        'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
+                    ])
+                    ->timeout(15)
+                    ->get($api2Endpoint, [
+                        'cpanel_jsonapi_user' => $cfg['cpanel_username'],
+                        'cpanel_jsonapi_apiversion' => 2,
+                        'cpanel_jsonapi_module' => 'SubDomain',
+                        'cpanel_jsonapi_func' => 'delsubdomain',
+                        'domain' => $fullDomain,
+                    ]);
+                $api2Json = $api2Resp->json() ?? [];
+                $api2Row = $api2Json['cpanelresult']['data'][0] ?? [];
+                $ok = $api2Resp->successful() && (int) ($api2Row['result'] ?? 0) === 1;
+            }
+
             return [
                 'status' => $ok ? 'success' : 'error',
                 'message' => $ok ? "Subdomain {$fullDomain} dihapus." : implode('; ', (array) ($json['errors'] ?? ['Gagal menghapus subdomain'])),
@@ -509,8 +565,9 @@ class SubdomainProvisioner
     private function triggerAutoSsl(array $cfg): void
     {
         try {
-            $endpoint = "https://{$cfg['cpanel_host']}:{$cfg['cpanel_port']}/execute/SSL/start_autossl_check_for_one_user";
-            Http::withoutVerifying()
+            // Endpoint UAPI cPanel resmi untuk memicu AutoSSL akun cPanel (port 2083)
+            $endpoint = "https://{$cfg['cpanel_host']}:{$cfg['cpanel_port']}/execute/SSL/start_autossl_check";
+            $res = Http::withoutVerifying()
                 ->withHeaders([
                     'Authorization' => "cpanel {$cfg['cpanel_username']}:{$cfg['cpanel_api_token']}",
                 ])
@@ -518,8 +575,15 @@ class SubdomainProvisioner
                     'force_ip_resolve' => 'v4',
                     'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
                 ])
-                ->timeout(10)
+                ->timeout(15)
                 ->get($endpoint);
+
+            if (!$res->successful()) {
+                Log::warning('cPanel UAPI start_autossl_check mengembalikan error', [
+                    'http' => $res->status(),
+                    'body' => substr($res->body(), 0, 250),
+                ]);
+            }
         } catch (\Throwable $e) {
             // AutoSSL bersifat best-effort di latar belakang
         }
