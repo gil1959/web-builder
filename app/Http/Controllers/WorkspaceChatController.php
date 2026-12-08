@@ -297,13 +297,39 @@ class WorkspaceChatController extends Controller
                 foreach ($toolCalls as $call) {
                     $funcName = $call['function']['name'] ?? '';
                     $rawArgs  = $call['function']['arguments'] ?? '{}';
-                    $args     = is_string($rawArgs) ? (json_decode($rawArgs, true) ?? []) : $rawArgs;
+                    $jsonDecodeFailed = false;
 
-                    if (in_array($funcName, ['write_file', 'patch_file'], true) && empty($args['relative_path']) && !empty($args['path'])) {
-                        $args['relative_path'] = $args['path'];
+                    if (is_array($rawArgs)) {
+                        $args = $rawArgs;
+                    } else {
+                        $decoded = json_decode((string) $rawArgs, true);
+                        if (is_array($decoded)) {
+                            $args = $decoded;
+                        } else {
+                            $args = [];
+                            $jsonDecodeFailed = true;
+                        }
                     }
 
-                    $execResult = $toolExecutor->executeToolCall($project, $funcName, $args);
+                    if ($jsonDecodeFailed) {
+                        $execResult = [
+                            'status' => 'error',
+                            'message' => "Argumen JSON untuk tool `{$funcName}` terpotong/tidak valid. Panggil `write_file` atau `patch_file` satu berkas per pemanggilan agar tidak terpotong.",
+                        ];
+                    } else {
+                        if (in_array($funcName, ['write_file', 'patch_file'], true) && empty($args['relative_path'])) {
+                            $args['relative_path'] = $args['path'] ?? $args['file_path'] ?? $args['filepath'] ?? $args['filename'] ?? $args['file'] ?? '';
+                        }
+
+                        try {
+                            $execResult = $toolExecutor->executeToolCall($project, $funcName, $args);
+                        } catch (\Throwable $toolErr) {
+                            $execResult = [
+                                'status' => 'error',
+                                'message' => 'Gagal mengeksekusi tool: ' . $toolErr->getMessage(),
+                            ];
+                        }
+                    }
 
                     if (in_array($funcName, ['write_file', 'patch_file'], true) && ($execResult['status'] ?? '') === 'success') {
                         $writtenFile = $execResult['file'] ?? ($args['relative_path'] ?? '');

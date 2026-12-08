@@ -1364,7 +1364,8 @@ class MultiAiRouterService
             $payload['max_completion_tokens'] = 16384;
         } else {
             $payload['temperature'] = 0.2;
-            $isHardCapped8k = str_contains($u, 'deepseek.com') || str_contains($u, 'groq.com');
+            $isDeepSeekLegacy8k = str_contains($u, 'deepseek.com') && !str_contains($lower, 'v4') && !str_contains($lower, 'reasoner');
+            $isHardCapped8k = $isDeepSeekLegacy8k || str_contains($u, 'groq.com');
             $payload['max_tokens'] = $isHardCapped8k ? 8192 : 16384;
         }
 

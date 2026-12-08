@@ -3140,4 +3140,116 @@ PHP;
         $this->assertEquals('success', $lastFrame['data']['status'] ?? null);
         $this->assertStringContainsString('NDJSON stream', $lastFrame['data']['reply'] ?? '');
     }
+
+    public function test_truncated_tool_call_json_and_empty_path_never_throw_is_a_directory_and_self_recover(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro', 'ai_credits' => 50000]);
+        $subdomain = 'ttrunc' . substr(uniqid(), -5);
+
+        // 1. Pastikan WorkspaceToolExecutor menolak path kosong/direktori tanpa file_put_contents Is a directory
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Toko Kos Truncated Test',
+            'subdomain' => $subdomain,
+            'description' => 'Web promosi kos-kosan dengan daftar kamar lengkap.',
+            'tech_stack' => 'laravel',
+            'storage_path' => config('ai_agent.workspaces_root') . '/' . $subdomain,
+            'status' => 'building',
+        ]);
+
+        try {
+            $executor = app(\App\Services\Ai\WorkspaceToolExecutor::class);
+            $emptyRes = $executor->writeFile($project, '', 'test');
+            $this->assertEquals('error', $emptyRes['status']);
+
+            // 2. Simulasikan Round 1 mengirim JSON argumen terpotong, lalu Round 2 memperbaiki & menyelesaikan full-stack
+            $mockRouter = \Mockery::mock(\App\Services\Ai\MultiAiRouterService::class);
+            $mockRouter->shouldReceive('chatWithFailover')->once()->andReturn([
+                'provider_id' => 11,
+                'provider_used' => 'Mock DeepSeek',
+                'model_used' => 'deepseek-v4-pro',
+                'finish_reason' => 'length',
+                'usage' => ['total_tokens' => 8192],
+                'message' => [
+                    'role' => 'assistant',
+                    'content' => '',
+                    'tool_calls' => [
+                        [
+                            'id' => 'call_trunc_1',
+                            'type' => 'function',
+                            'function' => [
+                                'name' => 'write_file',
+                                'arguments' => '{"relative_path":"public/index.php","content":"<!doctype html><html><body>terpotong',
+                            ],
+                        ],
+                    ],
+                ],
+            ]);
+
+            $capturedErrorMsg = '';
+            $mockRouter->shouldReceive('chatWithToolResults')->once()->andReturnUsing(
+                function ($messages, $tools, $systemPrompt, $toolCalls, $toolResults) use (&$capturedErrorMsg) {
+                    $capturedErrorMsg = (string) ($toolResults[0]['result']['message'] ?? '');
+                    return [
+                        'provider_id' => 11,
+                        'provider_used' => 'Mock DeepSeek',
+                        'model_used' => 'deepseek-v4-pro',
+                        'finish_reason' => 'tool_calls',
+                        'usage' => ['total_tokens' => 1600],
+                        'message' => [
+                            'role' => 'assistant',
+                            'content' => 'Seluruh berkas kos telah ditulis secara terpisah dan lengkap.',
+                            'tool_calls' => [
+                                [
+                                    'id' => 'call_ok_db',
+                                    'type' => 'function',
+                                    'function' => [
+                                        'name' => 'write_file',
+                                        'arguments' => json_encode([
+                                            'relative_path' => 'includes/db.php',
+                                            'content' => '<?php $pdo = new PDO("sqlite:" . __DIR__ . "/../database/database.sqlite"); $pdo->exec("CREATE TABLE IF NOT EXISTS kamar (id INTEGER PRIMARY KEY, nama TEXT)");',
+                                        ]),
+                                    ],
+                                ],
+                                [
+                                    'id' => 'call_ok_api',
+                                    'type' => 'function',
+                                    'function' => [
+                                        'name' => 'write_file',
+                                        'arguments' => json_encode([
+                                            'relative_path' => 'public/api.php',
+                                            'content' => '<?php require_once __DIR__ . "/../includes/db.php"; header("Content-Type: application/json"); echo json_encode(["status" => "ok", "data" => []]);',
+                                        ]),
+                                    ],
+                                ],
+                                [
+                                    'id' => 'call_ok_idx',
+                                    'type' => 'function',
+                                    'function' => [
+                                        'name' => 'write_file',
+                                        'arguments' => json_encode([
+                                            'relative_path' => 'public/index.php',
+                                            'content' => '<?php require_once __DIR__ . "/../includes/db.php"; ?><!doctype html><html lang="id"><head><meta charset="utf-8"><title>Toko Kos</title></head><body><header><nav>Toko Kos</nav></header><main><section><h1>Hunian Kos Modern Dekat Kampus</h1><p>Tersedia kamar AC dan non-AC lengkap dengan Wi-Fi cepat dan keamanan 24 jam.</p></section></main><footer><p>Hak Cipta 2026 Toko Kos</p></footer></body></html>',
+                                        ]),
+                                    ],
+                                ],
+                            ],
+                        ],
+                    ];
+                }
+            );
+
+            $generator = new \App\Services\Ai\ProjectGeneratorService($mockRouter, $executor);
+            $result = $generator->generate($project);
+
+            $this->assertEquals('success', $result['status']);
+            $this->assertStringContainsString('terpotong', strtolower($capturedErrorMsg));
+            $this->assertEquals('active', $project->fresh()->status);
+            $this->assertTrue(\Illuminate\Support\Facades\File::exists($project->absolute_storage_path . '/public/index.php'));
+        } finally {
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+        }
+    }
 }

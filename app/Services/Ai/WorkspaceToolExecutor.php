@@ -15,17 +15,28 @@ class WorkspaceToolExecutor
      */
     public function executeToolCall(Project $project, string $toolName, array $args): array
     {
+        $resolvedPath = trim((string) (
+            $args['relative_path']
+            ?? $args['path']
+            ?? $args['file_path']
+            ?? $args['filepath']
+            ?? $args['filename']
+            ?? $args['file']
+            ?? ''
+        ));
+        $resolvedContent = (string) ($args['content'] ?? $args['code'] ?? $args['body'] ?? '');
+
         return match ($toolName) {
             'write_file' => $this->writeFile(
                 $project,
-                $args['relative_path'] ?? '',
-                $args['content'] ?? ''
+                $resolvedPath,
+                $resolvedContent
             ),
             'patch_file' => $this->patchFile(
                 $project,
-                $args['relative_path'] ?? '',
-                $args['search_block'] ?? '',
-                $args['replace_block'] ?? ''
+                $resolvedPath,
+                (string) ($args['search_block'] ?? ''),
+                (string) ($args['replace_block'] ?? '')
             ),
             'execute_sqlite' => $this->executeSqlite(
                 $project,
@@ -57,7 +68,23 @@ class WorkspaceToolExecutor
      */
     public function writeFile(Project $project, string $relativePath, string $content): array
     {
+        $relativePath = ltrim(str_replace('\\', '/', trim($relativePath)), '/');
+        if ($relativePath === '' || str_ends_with($relativePath, '/')) {
+            return [
+                'status' => 'error',
+                'action' => 'write_file',
+                'message' => 'Parameter relative_path kosong atau berupa direktori (kemungkinan JSON argumen tool terpotong). Kirim ulang write_file dengan relative_path berkas yang spesifik (misal: includes/db.php atau public/index.php) dan pecah penulisan 1 berkas per pemanggilan.',
+            ];
+        }
+
         $safePath = $this->resolveSafePath($project, $relativePath);
+        if (is_dir($safePath)) {
+            return [
+                'status' => 'error',
+                'action' => 'write_file',
+                'message' => "Path '{$relativePath}' adalah direktori, bukan berkas. Tentukan nama berkas lengkap seperti '{$relativePath}/index.php'.",
+            ];
+        }
         $isPhpStack = in_array($project->tech_stack, ['laravel', 'php']);
 
         // Jika project adalah HTML / NextJS tetapi AI mencoba menulis public/index.php
@@ -92,9 +119,18 @@ class WorkspaceToolExecutor
      */
     public function patchFile(Project $project, string $relativePath, string $searchBlock, string $replaceBlock): array
     {
+        $relativePath = ltrim(str_replace('\\', '/', trim($relativePath)), '/');
+        if ($relativePath === '' || str_ends_with($relativePath, '/')) {
+            return [
+                'status' => 'error',
+                'action' => 'patch_file',
+                'message' => 'Parameter relative_path kosong atau berupa direktori. Sertakan path berkas lengkap (misal: public/index.php).',
+            ];
+        }
+
         $safePath = $this->resolveSafePath($project, $relativePath);
 
-        if (!File::exists($safePath)) {
+        if (!File::exists($safePath) || is_dir($safePath)) {
             return [
                 'status' => 'error',
                 'message' => "Berkas {$relativePath} tidak ditemukan untuk di-patch.",

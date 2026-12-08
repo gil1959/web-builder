@@ -182,13 +182,52 @@ class ProjectGeneratorService
             foreach ($toolCalls as $call) {
                 $fnName = $call['function']['name'] ?? '';
                 $rawArgs = $call['function']['arguments'] ?? '{}';
-                $args = is_array($rawArgs) ? $rawArgs : (json_decode((string) $rawArgs, true) ?? []);
+                $jsonDecodeFailed = false;
 
-                if (in_array($fnName, ['write_file', 'patch_file'], true) && empty($args['relative_path']) && !empty($args['path'])) {
-                    $args['relative_path'] = $args['path'];
+                if (is_array($rawArgs)) {
+                    $args = $rawArgs;
+                } else {
+                    $decoded = json_decode((string) $rawArgs, true);
+                    if (is_array($decoded)) {
+                        $args = $decoded;
+                    } else {
+                        $args = [];
+                        $jsonDecodeFailed = true;
+                        Log::warning('ProjectGeneratorService: JSON argumen tool_call tidak valid/terpotong.', [
+                            'project_id' => $project->id,
+                            'round' => $round,
+                            'tool' => $fnName,
+                            'finish_reason' => $currentResponse['finish_reason'] ?? null,
+                            'raw_length' => strlen((string) $rawArgs),
+                            'json_error' => json_last_error_msg(),
+                        ]);
+                    }
                 }
 
-                $execResult = $this->toolExecutor->executeToolCall($project, $fnName, $args);
+                if ($jsonDecodeFailed) {
+                    $execResult = [
+                        'status' => 'error',
+                        'message' => "Argumen JSON untuk tool `{$fnName}` terpotong/tidak valid (kemungkinan respons terlalu panjang dalam 1 giliran). WAJIB tulis berkas SATU PER SATU per pemanggilan `write_file` dengan isi bersih dan lengkap agar JSON tidak terpotong.",
+                    ];
+                } else {
+                    if (in_array($fnName, ['write_file', 'patch_file'], true) && empty($args['relative_path'])) {
+                        $args['relative_path'] = $args['path'] ?? $args['file_path'] ?? $args['filepath'] ?? $args['filename'] ?? $args['file'] ?? '';
+                    }
+
+                    try {
+                        $execResult = $this->toolExecutor->executeToolCall($project, $fnName, $args);
+                    } catch (\Throwable $toolErr) {
+                        Log::warning('ProjectGeneratorService: eksekusi tool gagal, meneruskan error ke AI untuk diperbaiki.', [
+                            'project_id' => $project->id,
+                            'tool' => $fnName,
+                            'error' => $toolErr->getMessage(),
+                        ]);
+                        $execResult = [
+                            'status' => 'error',
+                            'message' => 'Gagal mengeksekusi tool: ' . $toolErr->getMessage() . '. Perbaiki argumen dan panggil write_file kembali.',
+                        ];
+                    }
+                }
 
                 if ($fnName === 'write_file' && ($execResult['status'] ?? '') === 'success') {
                     $relPath = ltrim((string) ($args['relative_path'] ?? ''), '/');
@@ -759,6 +798,8 @@ URUTAN EKSEKUSI TOOL WAJIB (PANGGIL `write_file` UNTUK SEMUA LAPISAN):
 2. `public/api.php` — Backend JSON API lengkap (GET list/detail, POST tambah/booking/order/kontak/auth, PUT/DELETE bila perlu) memakai PDO prepared statements.
 3. `{$primaryUiFile}` — Halaman antarmuka lengkap responsif (Navbar responsif + drawer mobile, Hero penuh, seluruh seksi & fitur interaktif dari PRD di dalam `<main>`, formulir/filter terhubung ke backend/SQLite, testimoni/FAQ, CTA & Footer dengan `pb-24` jika ada tombol melayang). WAJIB pakai inline `<svg>` icon dan ZERO emoji Unicode!
 {$adminInstruction}{$stackExtraInstruction}
+CATATAN TEKNIS PENTING: Tulis maksimal 1–2 berkas per putaran tool `write_file` (misalnya tulis `includes/db.php` & `public/api.php` dahulu, lalu `public/index.php` di putaran berikutnya) agar argumen JSON tidak pernah terpotong oleh batas token output.
+
 Panggil tool `write_file` sekarang juga untuk membangun seluruh berkas di atas!
 PROMPT;
     }
