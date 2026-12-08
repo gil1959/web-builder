@@ -310,7 +310,13 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
                 setGenerationProgress(100);
                 setCurrentTaskLabel('Aplikasi web berhasil direkayasa oleh AI! Mengalihkan ke studio ruang kerja...');
                 setTimeout(() => {
-                    window.location.href = initRes.data.redirect_url || '/dashboard';
+                    const targetUrl = initRes.data.redirect_url || '/dashboard';
+                    if (initRes.data.redirect_url) {
+                        const sep = targetUrl.includes('?') ? '&' : '?';
+                        window.location.href = `${targetUrl}${sep}newly_created=1`;
+                    } else {
+                        window.location.href = targetUrl;
+                    }
                 }, 800);
                 return;
             }
@@ -399,7 +405,8 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
 
             setTimeout(() => {
                 if (completedData.redirect_url) {
-                    window.location.href = completedData.redirect_url;
+                    const sep = completedData.redirect_url.includes('?') ? '&' : '?';
+                    window.location.href = `${completedData.redirect_url}${sep}newly_created=1`;
                 } else {
                     router.visit('/dashboard');
                 }

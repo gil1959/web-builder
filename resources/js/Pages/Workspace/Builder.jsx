@@ -32,6 +32,7 @@ import {
     Paperclip,
     Image as ImageIcon,
     X,
+    Clock,
 } from 'lucide-react';
 
 export default function Builder({
@@ -51,6 +52,8 @@ export default function Builder({
     const canUseCustomDomain = capabilities.allow_custom_domain ?? (user?.plan === 'pro');
     const canExportSource = capabilities.allow_source_export ?? (user?.plan === 'pro');
     const [isExportLockedModalOpen, setIsExportLockedModalOpen] = useState(false);
+    const [isSubdomainActivationModalOpen, setIsSubdomainActivationModalOpen] = useState(false);
+    const [copiedSubdomainNotice, setCopiedSubdomainNotice] = useState(false);
 
     const [messages, setMessages] = useState(initialMessages);
     const [prompt, setPrompt] = useState('');
@@ -112,6 +115,51 @@ export default function Builder({
     const displayDomain = initialDisplayDomain || (wildcardEnabled && baseDomain
         ? `${project.subdomain}.${baseDomain}`
         : `${baseDomain ? baseDomain + '/' : ''}live/${project.subdomain}`);
+
+    // Pop-up pemberitahuan aktivasi subdomain & SSL (1-3 menit) saat proyek baru pertama kali dibuka
+    useEffect(() => {
+        if (!wildcardEnabled || !project?.id || typeof window === 'undefined') {
+            return;
+        }
+        const storageKey = `vc_subdomain_notice_dismissed_${project.id}`;
+        const params = new URLSearchParams(window.location.search);
+        const isNewlyCreatedQuery = params.get('newly_created') === '1';
+
+        if (isNewlyCreatedQuery) {
+            params.delete('newly_created');
+            const cleanQuery = params.toString();
+            const cleanUrl = window.location.pathname + (cleanQuery ? `?${cleanQuery}` : '') + window.location.hash;
+            window.history.replaceState({}, '', cleanUrl);
+        }
+
+        let alreadyDismissed = false;
+        try {
+            alreadyDismissed = window.localStorage.getItem(storageKey) === '1';
+        } catch {}
+
+        const createdAtMs = project.created_at ? new Date(project.created_at).getTime() : 0;
+        const isRecentlyCreated = createdAtMs > 0 && (Date.now() - createdAtMs) <= 5 * 60 * 1000;
+
+        if (isNewlyCreatedQuery || (isRecentlyCreated && !alreadyDismissed)) {
+            setIsSubdomainActivationModalOpen(true);
+        }
+    }, [wildcardEnabled, project?.id, project?.created_at]);
+
+    const dismissSubdomainActivationModal = () => {
+        setIsSubdomainActivationModalOpen(false);
+        if (project?.id && typeof window !== 'undefined') {
+            try {
+                window.localStorage.setItem(`vc_subdomain_notice_dismissed_${project.id}`, '1');
+            } catch {}
+        }
+    };
+
+    const handleCopyNoticeSubdomain = () => {
+        if (!fullLiveUrl) return;
+        navigator.clipboard?.writeText(fullLiveUrl);
+        setCopiedSubdomainNotice(true);
+        setTimeout(() => setCopiedSubdomainNotice(false), 2000);
+    };
 
     const getCsrfToken = () => {
         return document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
@@ -1501,6 +1549,96 @@ export default function Builder({
                         >
                             Lihat Pilihan Paket
                         </Link>
+                    </div>
+                </div>
+            </Modal>
+
+            {/* Pop-up Pemberitahuan Aktivasi Subdomain & SSL (1-3 Menit) saat Proyek Baru Dibuat */}
+            <Modal
+                isOpen={isSubdomainActivationModalOpen}
+                onClose={dismissSubdomainActivationModal}
+                title="Proyek Berhasil Dibuat — Aktivasi Subdomain"
+                maxWidth="max-w-lg"
+            >
+                <div className="space-y-4 text-xs">
+                    <div className="p-4 rounded-[12px] bg-blue-50/90 border border-blue-200 space-y-2.5">
+                        <div className="flex items-start space-x-3">
+                            <div className="w-9 h-9 rounded-xl bg-honk-blue text-white flex items-center justify-center shrink-0 shadow-soft">
+                                <Globe className="w-4 h-4" />
+                            </div>
+                            <div className="min-w-0 flex-1 space-y-1">
+                                <h4 className="font-bold text-sm text-slate-900">
+                                    Subdomain Publik Aktif dalam 1–3 Menit
+                                </h4>
+                                <p className="text-slate-600 leading-relaxed">
+                                    Alamat subdomain website Anda sedang didaftarkan dan sertifikat keamanan SSL (HTTPS) sedang diterbitkan otomatis oleh server.
+                                </p>
+                            </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-[10px] bg-white border border-blue-200/80">
+                            <span className="font-mono text-xs font-bold text-honk-blue truncate">
+                                {fullLiveUrl}
+                            </span>
+                            <button
+                                type="button"
+                                onClick={handleCopyNoticeSubdomain}
+                                className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-button bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[11px] shrink-0 transition"
+                            >
+                                {copiedSubdomainNotice ? (
+                                    <>
+                                        <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                        <span className="text-emerald-700">Tersalin</span>
+                                    </>
+                                ) : (
+                                    <>
+                                        <Copy className="w-3.5 h-3.5" />
+                                        <span>Salin</span>
+                                    </>
+                                )}
+                            </button>
+                        </div>
+                    </div>
+
+                    <div className="space-y-2.5">
+                        <div className="flex items-start space-x-2.5 p-3 rounded-[10px] bg-slate-50 border border-slate-200/80">
+                            <Clock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                            <div className="min-w-0">
+                                <div className="font-bold text-slate-800">Estimasi Aktivasi Domain &amp; HTTPS: 1–3 Menit</div>
+                                <p className="text-slate-600 leading-relaxed mt-0.5">
+                                    Jika tautan subdomain dibuka segera dan masih menampilkan halaman memuat atau peringatan SSL, tunggu 1–3 menit lalu segarkan (refresh) browser Anda.
+                                </p>
+                            </div>
+                        </div>
+
+                        <div className="flex items-start space-x-2.5 p-3 rounded-[10px] bg-emerald-50/70 border border-emerald-200/80">
+                            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                            <div className="min-w-0">
+                                <div className="font-bold text-emerald-900">Pratinjau Studio Langsung Siap Digunakan</div>
+                                <p className="text-emerald-800/90 leading-relaxed mt-0.5">
+                                    Sambil menunggu subdomain publik aktif, Anda sudah bisa meninjau, mencoba, dan mengedit website langsung melalui panel <strong>Pratinjau Langsung</strong> di studio ini.
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                        <a
+                            href={fullLiveUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-button bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs transition"
+                        >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>Buka Subdomain</span>
+                        </a>
+                        <button
+                            type="button"
+                            onClick={dismissSubdomainActivationModal}
+                            className="inline-flex items-center space-x-1.5 px-5 py-2 rounded-button bg-honk-blue hover:bg-blue-600 text-white font-bold uppercase tracking-wider text-xs shadow-soft transition"
+                        >
+                            <span>Mengerti &amp; Tutup</span>
+                        </button>
                     </div>
                 </div>
             </Modal>
