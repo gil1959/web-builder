@@ -743,6 +743,7 @@ ATURAN ARSITEKTUR & IMPLEMENTASI WAJIB:
 3. KEPATUHAN DESIGN.MD KETAT: Ikuti palet warna, tipografi, border, radius, tombol, serta mode terang/gelap pada Design.md tanpa mengorbankan keterbacaan atau responsivitas.
 4. KEAMANAN RUNTIME PHP 8.3 & SQLITE WAJIB:
    - DILARANG melakukan `require`/`require_once` ke berkas lokal yang belum Anda tulis dengan `write_file` (hanya `../includes/db.php` yang selalu tersedia).
+   - SELALU gunakan `require_once` (jangan `require`) saat memuat `../includes/db.php`, dan bungkus setiap fungsi pembantu di `includes/db.php` dengan `if (!function_exists('...')) { ... }` agar tidak pernah terjadi error `Cannot redeclare`.
    - Semua query SQLite wajib diawali `CREATE TABLE IF NOT EXISTS` dan dibungkus blok `try { ... } catch (\Throwable \$e) {}` agar tidak pernah memicu PDOException saat pertama kali dibuka.
    - Gunakan `if (session_status() === PHP_SESSION_NONE && !headers_sent()) { @session_start(); }`, jangan pernah memanggil `exit`/`die` di level atas `public/index.php`, dan selalu pakai null-coalescing (`?? ''`) untuk array/superglobal.
 5. Gunakan Bahasa Indonesia yang bersih, profesional, dan DILARANG keras menggunakan emoji Unicode apa pun (gunakan inline SVG icon di semua tempat).

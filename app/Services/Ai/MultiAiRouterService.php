@@ -968,14 +968,20 @@ class MultiAiRouterService
         }
         if (str_contains($lower, 'max_tokens') || str_contains($lower, 'max_completion_tokens')) {
             if (isset($retryPayload['max_tokens']) && str_contains($lower, 'max_completion_tokens')) {
-                $retryPayload['max_completion_tokens'] = min((int) $retryPayload['max_tokens'], 8192);
+                $retryPayload['max_completion_tokens'] = min((int) $retryPayload['max_tokens'], 16384);
                 unset($retryPayload['max_tokens'], $retryPayload['temperature']);
+                $changed = true;
+            } elseif (isset($retryPayload['max_tokens']) && (int) $retryPayload['max_tokens'] > 16384) {
+                $retryPayload['max_tokens'] = 16384;
                 $changed = true;
             } elseif (isset($retryPayload['max_tokens']) && (int) $retryPayload['max_tokens'] > 8192) {
                 $retryPayload['max_tokens'] = 8192;
                 $changed = true;
             } elseif (isset($retryPayload['max_tokens']) && (int) $retryPayload['max_tokens'] > 4096) {
                 $retryPayload['max_tokens'] = 4096;
+                $changed = true;
+            } elseif (isset($retryPayload['max_completion_tokens']) && (int) $retryPayload['max_completion_tokens'] > 16384) {
+                $retryPayload['max_completion_tokens'] = 16384;
                 $changed = true;
             } elseif (isset($retryPayload['max_completion_tokens']) && (int) $retryPayload['max_completion_tokens'] > 8192) {
                 $retryPayload['max_completion_tokens'] = 8192;
@@ -989,6 +995,10 @@ class MultiAiRouterService
 
         if ($changed) {
             $retryResp = $requestHttp->post($endpoint, $retryPayload);
+            if ($retryResp->status() === 400 && isset($retryPayload['max_tokens']) && (int) $retryPayload['max_tokens'] > 8192) {
+                $retryPayload['max_tokens'] = 8192;
+                $retryResp = $requestHttp->post($endpoint, $retryPayload);
+            }
             if ($retryResp->status() === 400 && isset($retryPayload['max_tokens']) && (int) $retryPayload['max_tokens'] > 4096) {
                 $retryPayload['max_tokens'] = 4096;
                 return $requestHttp->post($endpoint, $retryPayload);
@@ -1361,12 +1371,12 @@ class MultiAiRouterService
         ];
 
         if ($isOpenAiNewOrReasoning) {
-            $payload['max_completion_tokens'] = 16384;
+            $payload['max_completion_tokens'] = 32768;
         } else {
             $payload['temperature'] = 0.2;
             $isDeepSeekLegacy8k = str_contains($u, 'deepseek.com') && !str_contains($lower, 'v4') && !str_contains($lower, 'reasoner');
             $isHardCapped8k = $isDeepSeekLegacy8k || str_contains($u, 'groq.com');
-            $payload['max_tokens'] = $isHardCapped8k ? 8192 : 16384;
+            $payload['max_tokens'] = $isHardCapped8k ? 8192 : 32768;
         }
 
         if (!empty($tools)) {

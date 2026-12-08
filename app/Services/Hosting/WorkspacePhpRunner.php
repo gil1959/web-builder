@@ -236,8 +236,8 @@ PHP;
             ];
         }
 
-        // 4. Jalankan smoke-test eksekusi jika tidak berisiko bentrok deklarasi ulang fungsi/kelas
-        if ($this->hasSymbolCollision($inspection['functions'], $inspection['classes'])) {
+        // 4. Jalankan smoke-test eksekusi jika tidak berisiko bentrok deklarasi ulang fungsi/kelas (termasuk dari berkas yang di-require)
+        if ($this->hasTransitiveSymbolCollision($code, $fullPath, $inspection)) {
             return ['ok' => true, 'error' => null, 'output' => $code];
         }
 
@@ -522,6 +522,98 @@ PHP;
         }
 
         return null;
+    }
+
+    /**
+     * Memeriksa potensi tabrakan deklarasi fungsi/kelas baik langsung maupun transitif
+     * melalui berkas yang dimuat lewat require/include agar PHP tidak melempar fatal error
+     * "Cannot redeclare ..." saat memvalidasi beberapa berkas workspace dalam satu proses.
+     *
+     * @param  array{top_level_exit: bool, functions: array<int, string>, classes: array<int, string>}  $inspection
+     */
+    private function hasTransitiveSymbolCollision(string $code, string $fullPath, array $inspection): bool
+    {
+        if ($this->hasSymbolCollision($inspection['functions'], $inspection['classes'])) {
+            return true;
+        }
+
+        $includedSet = [];
+        foreach (get_included_files() as $inc) {
+            $normInc = str_replace('\\', '/', realpath($inc) ?: $inc);
+            $includedSet[strtolower($normInc)] = true;
+        }
+
+        $normSelf = strtolower(str_replace('\\', '/', realpath($fullPath) ?: $fullPath));
+        if (isset($includedSet[$normSelf])) {
+            return true;
+        }
+
+        $visited = [$normSelf => true];
+        return $this->scanIncludedFilesForCollision($code, dirname($fullPath), $includedSet, $visited, 0);
+    }
+
+    /**
+     * @param  array<string, bool>  $includedSet
+     * @param  array<string, bool>  $visited
+     */
+    private function scanIncludedFilesForCollision(
+        string $code,
+        string $baseDir,
+        array $includedSet,
+        array &$visited,
+        int $depth
+    ): bool {
+        if ($depth >= 4) {
+            return false;
+        }
+
+        if (!preg_match_all('/\b(require|include)(_once)?\s*\(?\s*(?:__DIR__\s*\.\s*)?[\'"]([^\'"]+\.php)[\'"]\s*\)?/i', $code, $matches, PREG_SET_ORDER)) {
+            return false;
+        }
+
+        foreach ($matches as $m) {
+            $isOnce = !empty($m[2]);
+            $rawTarget = $m[3];
+            $cleaned = ltrim(str_replace('\\', '/', $rawTarget), '/');
+            $candidate = $baseDir . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $cleaned);
+            if (!File::exists($candidate) || is_dir($candidate)) {
+                continue;
+            }
+
+            $realCand = realpath($candidate) ?: $candidate;
+            $normCand = strtolower(str_replace('\\', '/', $realCand));
+
+            // Jika berkas target sudah pernah dimuat di proses PHP ini dan dipanggil ulang tanpa _once,
+            // langsung hindari re-require agar tidak memicu Cannot redeclare
+            if (!$isOnce && isset($includedSet[$normCand])) {
+                return true;
+            }
+
+            if (isset($visited[$normCand])) {
+                continue;
+            }
+            $visited[$normCand] = true;
+
+            $childCode = (string) File::get($realCand);
+            try {
+                $childTokens = token_get_all($childCode, TOKEN_PARSE);
+                $childInspection = $this->inspectTokens($childTokens);
+                if ($this->hasSymbolCollision($childInspection['functions'], $childInspection['classes'])) {
+                    // Bila dipanggil tanpa _once atau belum masuk includedSet, berisiko fatal redeclare
+                    if (!$isOnce || !isset($includedSet[$normCand])) {
+                        return true;
+                    }
+                }
+            } catch (ParseError $e) {
+                continue;
+            }
+
+            if ($this->scanIncludedFilesForCollision($childCode, dirname($realCand), $includedSet, $visited, $depth + 1)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

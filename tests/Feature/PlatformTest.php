@@ -3252,4 +3252,42 @@ PHP;
             $project->delete();
         }
     }
+
+    public function test_workspace_php_validator_prevents_fatal_cannot_redeclare_across_index_db_and_api(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $subdomain = 'tredecl' . substr(uniqid(), -5);
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Toko Kos Redeclare Guard',
+            'subdomain' => $subdomain,
+            'description' => 'Uji pencegahan fatal error Cannot redeclare db() antar validasi index, db, dan api.',
+            'tech_stack' => 'laravel',
+            'storage_path' => config('ai_agent.workspaces_root') . '/' . $subdomain,
+            'status' => 'building',
+        ]);
+
+        try {
+            $executor = app(\App\Services\Ai\WorkspaceToolExecutor::class);
+            $runner = app(\App\Services\Hosting\WorkspacePhpRunner::class);
+            $uniqueFn = 'kos_db_helper_' . substr(uniqid(), -6);
+
+            $executor->writeFile($project, 'includes/db.php', "<?php\nfunction {$uniqueFn}() {\n    \$pdo = new PDO('sqlite:' . __DIR__ . '/../database/database.sqlite');\n    \$pdo->exec('CREATE TABLE IF NOT EXISTS kamar (id INTEGER PRIMARY KEY, nama TEXT)');\n    return \$pdo;\n}\n");
+            $executor->writeFile($project, 'public/index.php', "<?php require_once __DIR__ . '/../includes/db.php'; \$pdo = {$uniqueFn}(); ?><!doctype html><html lang=\"id\"><head><meta charset=\"utf-8\"><title>Kos Budi</title></head><body><header><nav>Kos Budi</nav></header><main><section><h1>Kos Budi Nyaman</h1><p>Daftar kamar kos bersih dengan fasilitas lengkap dekat kampus.</p></section></main><footer><p>Kos Budi 2026</p></footer></body></html>");
+            // Sengaja gunakan `require` (bukan `require_once`) seperti yang sering ditulis AI di api.php
+            $executor->writeFile($project, 'public/api.php', "<?php require __DIR__ . '/../includes/db.php'; \$pdo = {$uniqueFn}(); header('Content-Type: application/json'); echo json_encode(['status' => 'ok']);");
+
+            $idxCheck = $runner->inspectGeneratedPage($project, 'public/index.php');
+            $this->assertTrue($idxCheck['ok'], (string) ($idxCheck['error'] ?? ''));
+
+            $dbCheck = $runner->validatePhpFile($project, 'includes/db.php');
+            $this->assertTrue($dbCheck['ok'], (string) ($dbCheck['error'] ?? ''));
+
+            $apiCheck = $runner->validatePhpFile($project, 'public/api.php');
+            $this->assertTrue($apiCheck['ok'], (string) ($apiCheck['error'] ?? ''));
+        } finally {
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+        }
+    }
 }
