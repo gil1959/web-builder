@@ -107,6 +107,31 @@ class AndroidIconGenerator
     }
 
     /**
+     * Menghasilkan 1 berkas PNG pratinjau (192x192 squircle) agar user melihat ikon APK persis
+     * seperti yang akan muncul di layar HP Android sebelum kompilasi.
+     */
+    public function generatePreviewPngBytes(
+        string $workspacePublicDir,
+        string $appName,
+        ?string $explicitIconPath = null
+    ): string {
+        if (!extension_loaded('gd')) {
+            return '';
+        }
+
+        $logs = [];
+        $masterCanvas = $this->buildMasterLogoCanvas($workspacePublicDir, $appName, $logs, $explicitIconPath);
+        if (!$masterCanvas) {
+            return '';
+        }
+
+        $bytes = $this->renderDensityPngBytes($masterCanvas, 192, false);
+        imagedestroy($masterCanvas);
+
+        return $bytes;
+    }
+
+    /**
      * Membangun kanvas master 512x512 HD dari logo asli website pengguna.
      *
      * @param  array<int, string>  $logs
@@ -122,18 +147,26 @@ class AndroidIconGenerator
         $cssVarsMap = $this->readWorkspaceCssVars($workspacePublicDir);
         $brandColor = $this->detectBrandColor($html, $cssVarsMap);
 
-        // 0. Jika ada ikon eksplisit yang dikirim langsung
-        if ($explicitIconPath && file_exists($explicitIconPath)) {
-            $loaded = $this->loadImageFromFile($explicitIconPath);
-            if ($loaded) {
-                $logs[] = '[Icon Engine] Menggunakan ikon kustom yang dipilih pengguna untuk logo APK.';
-                $canvas = $this->composeRasterLogoCanvas($loaded, $brandColor);
-                imagedestroy($loaded);
-                return $canvas;
+        // 0. Ikon kustom yang diunggah langsung oleh user di modal APK (prioritas tertinggi)
+        $customCandidates = array_filter([
+            $explicitIconPath,
+            rtrim($workspacePublicDir, '/\\') . '/images/app-icon.png',
+            rtrim($workspacePublicDir, '/\\') . '/images/app-icon.jpg',
+            rtrim($workspacePublicDir, '/\\') . '/images/app-icon.webp',
+        ]);
+        foreach ($customCandidates as $customPath) {
+            if ($customPath && file_exists($customPath)) {
+                $loaded = $this->loadImageFromFile($customPath);
+                if ($loaded) {
+                    $logs[] = '[Icon Engine] Menggunakan ikon kustom yang dipilih pengguna untuk logo APK.';
+                    $canvas = $this->composeRasterLogoCanvas($loaded, $brandColor);
+                    imagedestroy($loaded);
+                    return $canvas;
+                }
             }
         }
 
-        // 1. Cari logo asli dari HTML halaman utama (<header>/<nav> <img>, <link rel="icon">, dll.)
+        // 1. Cari logo gambar asli dari HTML halaman utama (<header>/<nav> <img>, <link rel="icon">, dll.)
         $htmlCandidates = $this->extractImageCandidatesFromHtml($html);
         foreach ($htmlCandidates as $cand) {
             $resolved = $this->loadImageCandidate($cand['src'], $workspacePublicDir, $brandColor);
@@ -168,8 +201,24 @@ class AndroidIconGenerator
             }
         }
 
-        // 3. Ekstrak & render ikon <svg> brand asli dari <header> / <nav> website!
-        $headerSvgInfo = $this->extractHeaderBrandSvg($html, $cssVarsMap);
+        // 3. Isolasi blok brand kiri navbar (BUKAN tombol CTA / menu kanan)
+        $brandBlock = $this->extractHeaderBrandBlock($html);
+
+        // 3a. Deteksi logo kotak huruf/monogram asli di kiri navbar (contoh: `[ K ] KOS KOSAN`)
+        $monogramBadge = $this->extractHeaderBrandMonogram($brandBlock, $cssVarsMap);
+        if ($monogramBadge !== null) {
+            $logs[] = "[Icon Engine] Logo APK otomatis dirender dari kotak logo navbar web ('{$monogramBadge['text']}').";
+            return $this->renderHighResMonogramCanvas(
+                $monogramBadge['text'],
+                $monogramBadge['bg_color'],
+                $monogramBadge['fg_color'],
+                $monogramBadge['border_color'],
+                true
+            );
+        }
+
+        // 3b. Ekstrak & render ikon <svg> brand asli HANYA dari blok brand kiri (abaikan panah tombol CTA!)
+        $headerSvgInfo = $this->extractHeaderBrandSvg($brandBlock, $cssVarsMap);
         if ($headerSvgInfo !== null) {
             $svgBg = $headerSvgInfo['bg_color'] ?? $brandColor;
             $svgStroke = $headerSvgInfo['fg_color'] ?? null;
@@ -656,26 +705,118 @@ class AndroidIconGenerator
     }
 
     /**
-     * Mengekstrak ikon <svg> logo brand asli di dalam <header> / <nav> beserta warna latar wadahnya.
+     * Mengisolasi HANYA blok brand/logo pertama di sisi kiri <header>/<nav>
+     * (menyingkirkan tombol CTA kanan seperti `BOOKING KAMAR →`, menu <ul>, dan tombol hamburger).
+     */
+    private function extractHeaderBrandBlock(string $html): string
+    {
+        if (trim($html) === '') {
+            return '';
+        }
+
+        $headerInner = '';
+        if (preg_match('/<nav\b[^>]*>([\s\S]*?)<\/nav>/i', $html, $nm)) {
+            $headerInner = $nm[1];
+        } elseif (preg_match('/<header\b[^>]*>([\s\S]*?)<\/header>/i', $html, $hm)) {
+            $headerInner = $hm[1];
+        } else {
+            return '';
+        }
+
+        // Buang elemen tombol dan daftar menu navigasi agar tidak pernah salah mengambil ikon CTA/panah
+        $cleaned = preg_replace('/<button\b[^>]*>[\s\S]*?<\/button>/i', '', $headerInner) ?? $headerInner;
+        $cleaned = preg_replace('/<ul\b[^>]*>[\s\S]*?<\/ul>/i', '', $cleaned) ?? $cleaned;
+
+        // Ambil anchor <a> pertama yang bukan tombol CTA (biasanya <a href="/">[Logo] Nama Brand</a>)
+        if (preg_match_all('/<a\b[^>]*>[\s\S]*?<\/a>/i', $cleaned, $anchors)) {
+            foreach ($anchors[0] as $aTag) {
+                $plainText = strtolower(trim(strip_tags($aTag)));
+                if (preg_match('/\b(booking|pesan|order|daftar|login|masuk|hubungi|kontak|mulai|coba|whatsapp|beli|promo|harga|faq|testimoni|fasilitas|kamar)\b/i', $plainText)) {
+                    continue;
+                }
+                return $aTag;
+            }
+        }
+
+        // Fallback: ambil potongan awal navbar sebelum tautan menu pertama
+        return substr($cleaned, 0, 900);
+    }
+
+    /**
+     * Mendeteksi kotak logo huruf/monogram di blok brand kiri navbar (contoh: `[ K ] KOS KOSAN`).
+     *
+     * @param  array<string, string>  $cssVarsMap
+     * @return ?array{text: string, bg_color: array{0: int, 1: int, 2: int}, fg_color: array{0: int, 1: int, 2: int}, border_color: ?array{0: int, 1: int, 2: int}}
+     */
+    private function extractHeaderBrandMonogram(string $brandBlock, array $cssVarsMap): ?array
+    {
+        if (trim($brandBlock) === '') {
+            return null;
+        }
+
+        // Cari kotak huruf/inisial 1-2 karakter di dalam blok brand (misal `<div class="w-9 h-9 border...">K</div>`)
+        if (!preg_match('/<(div|span)\b([^>]*)>\s*([A-Za-z0-9]{1,2})\s*<\/\1>/i', $brandBlock, $m)) {
+            return null;
+        }
+
+        $attrs = (string) $m[2];
+        $letter = strtoupper(trim((string) $m[3]));
+        if ($letter === '') {
+            return null;
+        }
+
+        // Tentukan warna latar kotak logo asli (termasuk putih bersih `bg-white` atau kotak berborder tanpa bg gelap)
+        $bgColor = null;
+        if (preg_match('/\bbg-white\b/i', $attrs)) {
+            $bgColor = [255, 255, 255];
+        } else {
+            $bgColor = $this->extractColorFromSnippet($attrs, $cssVarsMap);
+        }
+
+        $hasBorder = (bool) preg_match('/\bborder\b/i', $attrs);
+        if ($bgColor === null) {
+            // Jika kotak punya border tanpa bg eksplisit (seperti kotak [ K ] pada tema terang), gunakan putih bersih
+            $bgColor = $hasBorder ? [255, 255, 255] : [15, 23, 42];
+        }
+
+        $fgColor = $this->extractTextOrStrokeColor($attrs, $cssVarsMap);
+        if ($fgColor === null) {
+            $fgColor = $this->isColorLight($bgColor) ? [15, 23, 42] : [255, 255, 255];
+        }
+
+        $borderColor = null;
+        if ($hasBorder) {
+            if (preg_match('/border-\[(#[0-9a-fA-F]{3,6})\]/i', $attrs, $bm)) {
+                $borderColor = $this->parseHexColor($bm[1]);
+            } elseif (preg_match('/border-black\b/i', $attrs)) {
+                $borderColor = [15, 23, 42];
+            } else {
+                $borderColor = $this->isColorLight($bgColor) ? [203, 213, 225] : [71, 85, 105];
+            }
+        }
+
+        return [
+            'text' => $letter,
+            'bg_color' => $bgColor,
+            'fg_color' => $fgColor,
+            'border_color' => $borderColor,
+        ];
+    }
+
+    /**
+     * Mengekstrak ikon <svg> logo brand asli HANYA di dalam blok brand kiri navbar
+     * (menolak ikon panah/chevron/menu/tombol CTA).
      *
      * @param  array<string, string>  $cssVarsMap
      * @return ?array{svg: string, bg_color: ?array{0: int, 1: int, 2: int}, fg_color: ?array{0: int, 1: int, 2: int}}
      */
-    private function extractHeaderBrandSvg(string $html, array $cssVarsMap): ?array
+    private function extractHeaderBrandSvg(string $brandBlock, array $cssVarsMap): ?array
     {
-        if (trim($html) === '') {
+        if (trim($brandBlock) === '') {
             return null;
         }
 
-        $searchScope = '';
-        if (preg_match('/<(?:header|nav)\b[^>]*>([\s\S]*?)<\/(?:header|nav)>/i', $html, $m)) {
-            $searchScope = $m[1];
-        } else {
-            $searchScope = substr($html, 0, 8000);
-        }
-
-        // Ambil elemen pembungkus + <svg> pertama di dalam header/nav (umumnya brand mark di kiri atas navbar)
-        if (!preg_match('/(<(?:a|div|span)\b[^>]*>[^<]{0,200})?(<svg\b[^>]*>[\s\S]*?<\/svg>)/i', $searchScope, $svgMatch)) {
+        if (!preg_match('/(<(?:a|div|span)\b[^>]*>[^<]{0,200})?(<svg\b[^>]*>[\s\S]*?<\/svg>)/i', $brandBlock, $svgMatch)) {
             return null;
         }
 
@@ -685,8 +826,7 @@ class AndroidIconGenerator
             return null;
         }
 
-        // Abaikan ikon hamburger menu (biasanya punya 3 garis horizontal sederhana dengan class/aria menu)
-        if (preg_match('/menu|hamburger|bars|close|x-mark/i', $wrapperTag . ' ' . $svgMarkup) && !preg_match('/logo|brand/i', $wrapperTag)) {
+        if ($this->isNonLogoUiSvg($svgMarkup, $wrapperTag)) {
             return null;
         }
 
@@ -698,6 +838,44 @@ class AndroidIconGenerator
             'bg_color' => $bgColor,
             'fg_color' => $fgColor,
         ];
+    }
+
+    /**
+     * Mendeteksi ikon UI generik (panah kanan/kiri, chevron, hamburger menu, close, search, check)
+     * agar tidak pernah salah dijadikan logo aplikasi APK.
+     */
+    private function isNonLogoUiSvg(string $svgMarkup, string $wrapperTag = ''): bool
+    {
+        $combined = strtolower($wrapperTag . ' ' . $svgMarkup);
+
+        if (
+            preg_match('/\b(arrow|chevron|caret|menu|hamburger|bars|close|x-mark|search|magnify|phone|whatsapp|mail|clock|check)\b/i', $combined)
+            && !preg_match('/\b(logo|brand|emblem)\b/i', $wrapperTag)
+        ) {
+            return true;
+        }
+
+        // Pola path standar Lucide/Heroicons untuk arrow-right (`M5 12h14` + `m12 5 7 7-7 7`), chevron, & hamburger menu
+        $normalized = preg_replace('/\s+/', ' ', $svgMarkup) ?? $svgMarkup;
+        $arrowPatterns = [
+            '/M\s*5[\s,]+12\s*[Hh]\s*14/i',
+            '/m\s*12[\s,]+5\s+7[\s,]+7[\s,]+-7[\s,]+7/i',
+            '/M\s*14[\s,]+5\s*[Ll]\s*21[\s,]+12/i',
+            '/M\s*13[\s,]+7\s*[Ll]\s*18[\s,]+12/i',
+            '/M\s*17[\s,]+8\s*[Ll]\s*21[\s,]+12/i',
+            '/M\s*9[\s,]+5\s*[Ll]\s*16[\s,]+12/i',
+            '/M\s*4[\s,]+6\s*[Hh]\s*16.*M\s*4[\s,]+12\s*[Hh]\s*16/i',
+            '/M\s*3[\s,]+12\s*[Hh]\s*18.*M\s*3[\s,]+6\s*[Hh]\s*18/i',
+            '/points\s*=\s*["\']\s*12\s+5\s+19\s+12\s+12\s+19\s*["\']/i',
+            '/points\s*=\s*["\']\s*9\s+18\s+15\s+12\s+9\s+6\s*["\']/i',
+        ];
+        foreach ($arrowPatterns as $pat) {
+            if (preg_match($pat, $normalized)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -900,37 +1078,62 @@ class AndroidIconGenerator
     }
 
     /**
-     * Fallback monogram brand beresolusi tinggi (512x512) dengan huruf besar proporsional (55% tinggi ikon).
+     * Merender monogram brand beresolusi tinggi (512x512) dengan huruf besar proporsional (55% tinggi ikon).
+     * Mendukung warna latar/teks/border eksak dari kotak logo navbar (seperti `[ K ]` pada `KOS KOSAN`).
      *
      * @param  array{0: int, 1: int, 2: int}  $brandColor
+     * @param  ?array{0: int, 1: int, 2: int}  $explicitFgColor
+     * @param  ?array{0: int, 1: int, 2: int}  $borderColor
      * @return \GdImage
      */
-    private function renderHighResMonogramCanvas(string $appName, array $brandColor)
-    {
+    private function renderHighResMonogramCanvas(
+        string $appName,
+        array $brandColor,
+        ?array $explicitFgColor = null,
+        ?array $borderColor = null,
+        bool $useLiteralText = false
+    ) {
         $size = 512;
         $workSize = 1024;
         $work = imagecreatetruecolor($workSize, $workSize);
         imagealphablending($work, true);
         imagesavealpha($work, true);
 
-        $this->fillBrandBackground($work, $brandColor);
+        if ($this->isColorLight($brandColor) && $brandColor[0] >= 245 && $brandColor[1] >= 245 && $brandColor[2] >= 245) {
+            $solidWhite = imagecolorallocate($work, 255, 255, 255);
+            imagefilledrectangle($work, 0, 0, $workSize - 1, $workSize - 1, $solidWhite);
+        } else {
+            $this->fillBrandBackground($work, $brandColor);
+        }
 
-        $fgRgb = $this->isColorLight($brandColor) ? [15, 23, 42] : [255, 255, 255];
+        // Jika kotak logo asli di navbar memiliki border tegas, gambar bingkai dalam rapi
+        if ($borderColor !== null) {
+            $bCol = imagecolorallocate($work, $borderColor[0], $borderColor[1], $borderColor[2]);
+            $inset = 54.0;
+            $pts = $this->roundedRectOutlinePoints($inset, $inset, $workSize - $inset, $workSize - $inset, 140.0);
+            $this->drawThickPolyline($work, $pts, true, 24.0, $bCol);
+        }
+
+        $fgRgb = $explicitFgColor ?? ($this->isColorLight($brandColor) ? [15, 23, 42] : [255, 255, 255]);
         $fg = imagecolorallocate($work, $fgRgb[0], $fgRgb[1], $fgRgb[2]);
 
-        // Ambil 1-2 huruf inisial yang bermakna dari nama aplikasi
-        $words = preg_split('/[\s\-_]+/', trim($appName)) ?: [];
-        $words = array_values(array_filter(array_map(
-            static fn ($w) => preg_replace('/[^a-zA-Z0-9]/', '', $w),
-            $words
-        )));
-
-        if (count($words) >= 2) {
-            $monogram = strtoupper(substr($words[0], 0, 1) . substr($words[1], 0, 1));
-        } elseif (count($words) === 1) {
-            $monogram = strtoupper(substr($words[0], 0, 1));
+        if ($useLiteralText) {
+            $monogram = strtoupper(substr(preg_replace('/[^a-zA-Z0-9]/', '', $appName) ?: 'A', 0, 2));
         } else {
-            $monogram = 'A';
+            // Ambil 1-2 huruf inisial yang bermakna dari nama aplikasi
+            $words = preg_split('/[\s\-_]+/', trim($appName)) ?: [];
+            $words = array_values(array_filter(array_map(
+                static fn ($w) => preg_replace('/[^a-zA-Z0-9]/', '', $w),
+                $words
+            )));
+
+            if (count($words) >= 2) {
+                $monogram = strtoupper(substr($words[0], 0, 1) . substr($words[1], 0, 1));
+            } elseif (count($words) === 1) {
+                $monogram = strtoupper(substr($words[0], 0, 1));
+            } else {
+                $monogram = 'A';
+            }
         }
 
         $ttfFont = $this->findBoldTtfFont();

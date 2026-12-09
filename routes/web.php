@@ -134,6 +134,9 @@ Route::middleware(['auth', 'verified'])->group(function () {
         ->middleware('pro.plan:android_build')
         ->name('projects.build_android');
 
+    Route::get('/projects/{project}/android-icon-preview', [AndroidAppController::class, 'iconPreview'])
+        ->name('projects.android_icon_preview');
+
     Route::get('/projects/{project}/download-apk', [AndroidAppController::class, 'downloadApk'])
         ->name('projects.download_apk');
 

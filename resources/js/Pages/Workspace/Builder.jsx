@@ -259,10 +259,29 @@ export default function Builder({
     const [androidPackageName, setAndroidPackageName] = useState(
         project.android_package_name || `com.vibecoder.${project.subdomain.replace(/[^a-zA-Z0-9]/g, '')}`
     );
+    const [androidIconFile, setAndroidIconFile] = useState(null);
+    const [androidIconPreview, setAndroidIconPreview] = useState(null);
+    const [androidIconRefreshKey, setAndroidIconRefreshKey] = useState(1);
     const [androidLogs, setAndroidLogs] = useState([]);
     const [apkDownloadUrl, setApkDownloadUrl] = useState(
         project.apk_file_path ? `/projects/${project.id}/download-apk` : null
     );
+
+    const handleAndroidIconSelect = (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        setAndroidIconFile(file);
+        setAndroidIconPreview(URL.createObjectURL(file));
+    };
+
+    const handleResetAndroidIcon = () => {
+        if (androidIconPreview) {
+            URL.revokeObjectURL(androidIconPreview);
+        }
+        setAndroidIconFile(null);
+        setAndroidIconPreview(null);
+        setAndroidIconRefreshKey((k) => k + 1);
+    };
 
     // Modal Domain Kustom States
     const [isDomainModalOpen, setIsDomainModalOpen] = useState(false);
@@ -532,21 +551,25 @@ export default function Builder({
     const handleCompileAndroid = async (target = 'apk') => {
         setIsBuildingAndroid(true);
         setAndroidLogs([
-            'Memulai pipeline kompilasi Capacitor Android...',
-            'Menyiapkan berkas aset web publik dan SQLite bootstrap...',
-            'Sinkronisasi android platform manifest...',
+            'Memulai pipeline kompilasi Android APK Engine...',
+            'Mengekstrak logo asli website untuk ikon aplikasi Android...',
             `Konfigurasi nama paket: ${androidPackageName}`,
         ]);
 
         try {
-            const res = await axios.post(`/projects/${project.id}/build-android`, {
-                package_name: androidPackageName,
-                app_name: project.name,
-                target: target,
-            }, {
+            const formData = new FormData();
+            formData.append('package_name', androidPackageName);
+            formData.append('app_name', project.name);
+            formData.append('target', target);
+            if (androidIconFile) {
+                formData.append('custom_icon', androidIconFile);
+            }
+
+            const res = await axios.post(`/projects/${project.id}/build-android`, formData, {
                 headers: {
                     'X-CSRF-TOKEN': getCsrfToken(),
                     'X-Requested-With': 'XMLHttpRequest',
+                    'Content-Type': 'multipart/form-data',
                 },
                 withCredentials: true,
             });
@@ -554,12 +577,16 @@ export default function Builder({
             const data = res.data;
 
             if (data.status === 'success') {
-                setAndroidLogs((prev) => [
-                    ...prev,
-                    'Kompilasi Gradle Daemon berhasil diselesaikan tanpa kendala.',
-                    `Berkas siap diunduh: ${project.subdomain}-release.apk`,
-                ]);
+                setAndroidLogs(
+                    Array.isArray(data.logs) && data.logs.length > 0
+                        ? data.logs
+                        : [
+                              'Kompilasi APK berhasil diselesaikan tanpa kendala.',
+                              `Berkas siap diunduh: ${project.subdomain}-release.apk`,
+                          ]
+                );
                 setApkDownloadUrl(`/projects/${project.id}/download-apk`);
+                setAndroidIconRefreshKey((k) => k + 1);
             } else {
                 setAndroidLogs((prev) => [
                     ...prev,
@@ -569,7 +596,7 @@ export default function Builder({
         } catch (err) {
             setAndroidLogs((prev) => [
                 ...prev,
-                'Terjadi galat jaringan selama proses kompilasi berlangsung.',
+                err.response?.data?.message || 'Terjadi galat jaringan selama proses kompilasi berlangsung.',
             ]);
         } finally {
             setIsBuildingAndroid(false);
@@ -1290,6 +1317,55 @@ export default function Builder({
                         </div>
                     ) : (
                         <>
+                            {/* Pratinjau Ikon Aplikasi di Layar HP Android + Opsi Ganti Manual */}
+                            <div className="p-3.5 rounded-[12px] bg-slate-50 border border-slate-200 flex items-center gap-4">
+                                <div className="flex flex-col items-center space-y-1.5 flex-shrink-0">
+                                    <div className="w-16 h-16 rounded-[18px] overflow-hidden shadow-md border border-slate-200 bg-white flex items-center justify-center">
+                                        <img
+                                            src={androidIconPreview || `/projects/${project.id}/android-icon-preview?v=${androidIconRefreshKey}&p=${previewKey}`}
+                                            alt={`Ikon ${project.name}`}
+                                            className="w-full h-full object-cover"
+                                        />
+                                    </div>
+                                    <span className="text-[10px] font-semibold text-slate-600 max-w-[80px] truncate text-center">
+                                        {project.name}
+                                    </span>
+                                </div>
+                                <div className="flex-1 min-w-0 space-y-2">
+                                    <div>
+                                        <h4 className="font-bold text-slate-800 text-xs">
+                                            Ikon Aplikasi di Layar HP Android
+                                        </h4>
+                                        <p className="text-[11px] text-slate-500 leading-relaxed mt-0.5">
+                                            {androidIconFile
+                                                ? `Menggunakan ikon kustom: ${androidIconFile.name}`
+                                                : 'Terdeteksi otomatis dari logo navbar / favicon website Anda.'}
+                                        </p>
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        <label className="cursor-pointer inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-button bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 font-bold text-[11px] transition shadow-sm">
+                                            <ImageIcon className="w-3.5 h-3.5 text-honk-blue" />
+                                            <span>{androidIconFile ? 'Ganti Gambar Lain' : 'Ganti Ikon Manual (Opsional)'}</span>
+                                            <input
+                                                type="file"
+                                                accept="image/png,image/jpeg,image/webp"
+                                                onChange={handleAndroidIconSelect}
+                                                className="hidden"
+                                            />
+                                        </label>
+                                        {androidIconFile && (
+                                            <button
+                                                type="button"
+                                                onClick={handleResetAndroidIcon}
+                                                className="px-2.5 py-1.5 rounded-button bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold text-[11px] transition"
+                                            >
+                                                Kembali ke Otomatis
+                                            </button>
+                                        )}
+                                    </div>
+                                </div>
+                            </div>
+
                             <div>
                                 <label className="block font-semibold uppercase tracking-wider text-slate-700 mb-1.5">
                                     Nama Paket Android

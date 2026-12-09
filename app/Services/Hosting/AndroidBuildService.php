@@ -9,8 +9,12 @@ use Exception;
 
 class AndroidBuildService
 {
-    public function compileAndroidApp(Project $project, string $packageName, string $appName): array
-    {
+    public function compileAndroidApp(
+        Project $project,
+        string $packageName,
+        string $appName,
+        ?string $explicitIconPath = null
+    ): array {
         if (!$project->user || (!$project->user->canBuildAndroid() && !$project->user->isAdmin())) {
             throw new Exception("Fitur Kompilasi Berkas APK dan AAB eksklusif untuk paket yang mendukung Android Build.");
         }
@@ -119,7 +123,8 @@ XML;
             "{$androidScaffoldDir}/android/app/src/main/res",
             "{$storagePath}/public",
             $appName,
-            $logs
+            $logs,
+            $explicitIconPath
         );
 
         $logs[] = '[Capacitor] Berkas scaffolding capacitor.config.json dan AndroidManifest.xml berhasil dibuat.';
@@ -155,7 +160,8 @@ XML;
             $appName,
             $apkFinalPath,
             $aabFinalPath,
-            $logs
+            $logs,
+            $explicitIconPath
         );
 
         // Jika Android SDK/JDK/shell_exec tidak tersedia (seperti di shared hosting cPanel), gunakan PurePhpApkBuilder
@@ -172,7 +178,8 @@ XML;
                 "{$storagePath}/public",
                 $apkFinalPath,
                 $aabFinalPath,
-                $logs
+                $logs,
+                $explicitIconPath
             );
         }
 
@@ -225,7 +232,8 @@ XML;
         string $appName,
         string $apkFinalPath,
         string $aabFinalPath,
-        array &$logs
+        array &$logs,
+        ?string $explicitIconPath = null
     ): bool {
         $sdkDir = env('ANDROID_HOME') ?: env('ANDROID_SDK_ROOT');
         if (!$sdkDir || !is_dir($sdkDir)) {
@@ -330,7 +338,7 @@ XML;
 
         // 1. Ekstrak Logo Web Pengguna & Generate Multi-density Icon Android
         $logs[] = '[Asset & Icon] Menghasilkan ikon aplikasi resmi dari logo web pengguna...';
-        $this->generateAppIcons($resDir, $storagePath, $appName, $logs);
+        $this->generateAppIcons($resDir, $storagePath, $appName, $logs, $explicitIconPath);
 
         // 2. Siapkan Berkas Web (HTML/CSS/JS) ke dalam assets/www untuk WebView Instan
         $logs[] = '[WebView Engine] Mengemas kode web ke dalam bundle aset lokal aplikasi (assets/www)...';
@@ -612,13 +620,19 @@ JAVA;
      *
      * @param  array<int, string>  $logs
      */
-    private function generateAppIcons(string $resDir, string $storagePath, string $appName, array &$logs = []): void
-    {
+    private function generateAppIcons(
+        string $resDir,
+        string $storagePath,
+        string $appName,
+        array &$logs = [],
+        ?string $explicitIconPath = null
+    ): void {
         app(AndroidIconGenerator::class)->generateResDirectoryIcons(
             $resDir,
             "{$storagePath}/public",
             $appName,
-            $logs
+            $logs,
+            $explicitIconPath
         );
     }
 }

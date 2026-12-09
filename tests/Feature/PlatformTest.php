@@ -3899,4 +3899,195 @@ MD;
             $project->delete();
         }
     }
+
+    public function test_project_export_zip_generates_authentic_structure_for_laravel_nextjs_and_vitejs(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro']);
+        $exporter = app(\App\Services\Hosting\ProjectExportService::class);
+
+        $createdProjects = [];
+        $zipFiles = [];
+
+        try {
+            $sampleHtml = '<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Kos Keren</title><link rel="stylesheet" href="design-theme.css"><style>.hero{color:#111;}</style></head><body class="bg-white text-black"><main><section><h1>Kos Keren Nusantara</h1><p>Hunian nyaman dekat kampus.</p></section></main><script>window.__kosReady=true;</script></body></html>';
+            $sampleAdmin = '<!doctype html><html lang="id"><head><title>Admin Kos</title></head><body><main><h1>Panel Admin</h1></main></body></html>';
+
+            foreach (['laravel', 'nextjs', 'vitejs'] as $stack) {
+                $sub = 'texp' . substr($stack, 0, 3) . substr(uniqid(), -4);
+                $proj = Project::create([
+                    'user_id' => $user->id,
+                    'name' => 'Proyek Export ' . strtoupper($stack),
+                    'subdomain' => $sub,
+                    'description' => "Uji ekspor struktur ZIP untuk stack {$stack}.",
+                    'tech_stack' => $stack,
+                    'storage_path' => config('ai_agent.workspaces_root') . '/' . $sub,
+                    'status' => 'active',
+                ]);
+                $createdProjects[] = $proj;
+
+                $dir = $proj->absolute_storage_path;
+                \Illuminate\Support\Facades\File::ensureDirectoryExists("{$dir}/public/images");
+                \Illuminate\Support\Facades\File::ensureDirectoryExists("{$dir}/includes");
+                \Illuminate\Support\Facades\File::ensureDirectoryExists("{$dir}/database");
+                \Illuminate\Support\Facades\File::put("{$dir}/public/index.php", $sampleHtml);
+                \Illuminate\Support\Facades\File::put("{$dir}/public/admin.php", $sampleAdmin);
+                \Illuminate\Support\Facades\File::put("{$dir}/public/design-theme.css", ":root { --brand: #ff5500; }\n");
+                \Illuminate\Support\Facades\File::put("{$dir}/public/images/sample.png", 'PNGDATA');
+                \Illuminate\Support\Facades\File::put("{$dir}/includes/db.php", "<?php\n\$pdo = new PDO('sqlite:' . __DIR__ . '/../database/database.sqlite');\n");
+                \Illuminate\Support\Facades\File::put("{$dir}/database/database.sqlite", '');
+
+                $zipPath = $exporter->generateZip($proj);
+                $zipFiles[] = $zipPath;
+                $this->assertFileExists($zipPath);
+
+                $zip = new \ZipArchive();
+                $this->assertTrue($zip->open($zipPath) === true);
+
+                $entries = [];
+                for ($i = 0; $i < $zip->numFiles; $i++) {
+                    $entries[] = $zip->getNameIndex($i);
+                }
+
+                if ($stack === 'laravel') {
+                    $this->assertContains('artisan', $entries);
+                    $this->assertContains('composer.json', $entries);
+                    $this->assertContains('bootstrap/app.php', $entries);
+                    $this->assertContains('routes/web.php', $entries);
+                    $this->assertContains('app/Http/Controllers/WorkspaceController.php', $entries);
+                    $this->assertContains('resources/views/pages/index.php', $entries);
+                    $this->assertContains('database/database.sqlite', $entries);
+                    $this->assertContains('public/index.php', $entries);
+                    $this->assertContains('README.md', $entries);
+                    $this->assertEmpty(array_filter($entries, fn ($e) => str_starts_with($e, 'vendor/')));
+                } elseif ($stack === 'nextjs') {
+                    $this->assertContains('package.json', $entries);
+                    $this->assertContains('next.config.mjs', $entries);
+                    $this->assertContains('tsconfig.json', $entries);
+                    $this->assertContains('app/layout.tsx', $entries);
+                    $this->assertContains('app/globals.css', $entries);
+                    $this->assertContains('app/page.tsx', $entries);
+                    $this->assertContains('app/admin/page.tsx', $entries);
+                    $this->assertContains('public/images/sample.png', $entries);
+                    $this->assertContains('README.md', $entries);
+                    $this->assertNotContains('.htaccess', $entries);
+                    $this->assertEmpty(array_filter($entries, fn ($e) => str_ends_with(strtolower($e), '.php')), 'ZIP Next.js tidak boleh berisi berkas .php');
+                    $this->assertStringContainsString('npm run dev', (string) $zip->getFromName('README.md'));
+                    $this->assertStringContainsString('Kos Keren Nusantara', (string) $zip->getFromName('app/page.tsx'));
+                } else {
+                    $this->assertContains('package.json', $entries);
+                    $this->assertContains('vite.config.js', $entries);
+                    $this->assertContains('index.html', $entries);
+                    $this->assertContains('src/main.jsx', $entries);
+                    $this->assertContains('src/index.css', $entries);
+                    $this->assertContains('src/App.jsx', $entries);
+                    $this->assertContains('public/images/sample.png', $entries);
+                    $this->assertContains('README.md', $entries);
+                    $this->assertNotContains('.htaccess', $entries);
+                    $this->assertEmpty(array_filter($entries, fn ($e) => str_ends_with(strtolower($e), '.php')), 'ZIP Vite.js tidak boleh berisi berkas .php');
+                    $appJsx = (string) $zip->getFromName('src/App.jsx');
+                    $this->assertStringContainsString('Kos Keren Nusantara', $appJsx);
+                    $this->assertStringNotContainsString(': HTMLScriptElement[]', $appJsx);
+                }
+
+                $zip->close();
+            }
+        } finally {
+            foreach ($zipFiles as $zf) {
+                if (file_exists($zf)) {
+                    @unlink($zf);
+                }
+            }
+            foreach ($createdProjects as $p) {
+                \Illuminate\Support\Facades\File::deleteDirectory($p->absolute_storage_path);
+                $p->delete();
+            }
+        }
+    }
+
+    public function test_android_icon_generator_renders_navbar_letter_logo_and_ignores_cta_arrow_svg(): void
+    {
+        if (!extension_loaded('gd')) {
+            $this->markTestSkipped('Ekstensi PHP GD tidak aktif.');
+        }
+
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro']);
+
+        $sub = 'tkosico' . substr(uniqid(), -5);
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Kos Kosan',
+            'subdomain' => $sub,
+            'description' => 'Uji deteksi kotak huruf K navbar tanpa nyasar ke panah CTA.',
+            'tech_stack' => 'laravel',
+            'storage_path' => config('ai_agent.workspaces_root') . '/' . $sub,
+            'status' => 'active',
+        ]);
+
+        try {
+            $pubDir = $project->absolute_storage_path . '/public';
+            \Illuminate\Support\Facades\File::ensureDirectoryExists($pubDir);
+
+            // Struktur persis seperti web KOS KOSAN: kiri `[ K ] KOS KOSAN`, kanan tombol `BOOKING KAMAR →` dengan SVG panah
+            $kosHtml = <<<'HTML'
+<!doctype html>
+<html lang="id">
+<head><meta charset="utf-8"><title>Kos Kosan</title></head>
+<body class="bg-white text-black">
+  <header class="border-b border-slate-200">
+    <nav class="max-w-7xl mx-auto px-4 flex items-center justify-between h-16">
+      <a href="/" class="flex items-center gap-3">
+        <div class="w-9 h-9 border border-slate-300 bg-white text-black flex items-center justify-center font-bold">K</div>
+        <span class="font-black text-xl">KOS KOSAN</span>
+      </a>
+      <ul class="hidden lg:flex items-center gap-4">
+        <li><a href="#kamar">KAMAR</a></li>
+        <li><a href="#fasilitas">FASILITAS</a></li>
+      </ul>
+      <a href="#booking" class="px-4 py-2 border border-black bg-white text-black inline-flex items-center gap-2">
+        <span>BOOKING KAMAR</span>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+      </a>
+    </nav>
+  </header>
+  <main><section><h1>KOS KOSAN</h1></section></main>
+</body>
+</html>
+HTML;
+            \Illuminate\Support\Facades\File::put("{$pubDir}/index.php", $kosHtml);
+
+            $iconGen = app(\App\Services\Hosting\AndroidIconGenerator::class);
+            $logs = [];
+            $entries = $iconGen->generateApkIconEntries($pubDir, 'Kos Kosan', $logs);
+            $joinedLogs = implode("\n", $logs);
+
+            // Harus mendeteksi kotak logo navbar ('K'), BUKAN SVG panah dari tombol BOOKING KAMAR
+            $this->assertStringContainsString("kotak logo navbar web ('K')", $joinedLogs);
+            $this->assertStringNotContainsString('logo SVG', $joinedLogs);
+            $this->assertArrayHasKey('res/mipmap-xxxhdpi-v4/ic_launcher.png', $entries);
+
+            // Verifikasi piksel latar ikon adalah putih (sesuai kotak [ K ] di navbar), bukan kotak hitam/biru panah
+            $img = imagecreatefromstring($entries['res/mipmap-xxxhdpi-v4/ic_launcher.png']);
+            $this->assertNotFalse($img);
+            $bgPixel = imagecolorat($img, 35, 35);
+            $this->assertGreaterThan(230, ($bgPixel >> 16) & 0xFF);
+            $this->assertGreaterThan(230, ($bgPixel >> 8) & 0xFF);
+            $this->assertGreaterThan(230, $bgPixel & 0xFF);
+            imagedestroy($img);
+
+            // Verifikasi endpoint GET /projects/{project}/android-icon-preview mengembalikan PNG 192x192
+            $previewResp = $this->actingAs($user)->get("/projects/{$project->id}/android-icon-preview");
+            $previewResp->assertStatus(200);
+            $previewResp->assertHeader('content-type', 'image/png');
+            $previewImg = imagecreatefromstring($previewResp->getContent());
+            $this->assertNotFalse($previewImg);
+            $this->assertEquals(192, imagesx($previewImg));
+            $this->assertEquals(192, imagesy($previewImg));
+            imagedestroy($previewImg);
+        } finally {
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+        }
+    }
 }

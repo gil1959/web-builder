@@ -20,8 +20,9 @@ class ProjectExportController extends Controller
         }
 
         $zipPath = $exportService->generateZip($project);
+        $stack = strtolower(trim((string) ($project->tech_stack ?: 'laravel')));
 
-        return response()->download($zipPath, "{$project->subdomain}_source_code.zip");
+        return response()->download($zipPath, "{$project->subdomain}_{$stack}_source.zip");
     }
 }
 

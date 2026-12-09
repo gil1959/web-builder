@@ -27,7 +27,8 @@ class PurePhpApkBuilder
         string $workspacePublicDir,
         string $apkOutputPath,
         string $aabOutputPath,
-        array &$logs = []
+        array &$logs = [],
+        ?string $explicitIconPath = null
     ): bool {
         if (!file_exists($baseApkPath)) {
             throw new Exception("Berkas template base APK tidak ditemukan pada {$baseApkPath}.");
@@ -102,9 +103,9 @@ class PurePhpApkBuilder
             }
         }
 
-        // 4. Generate custom launcher icons otomatis dari logo asli website (<img>, favicon, SVG header, atau monogram HD)
+        // 4. Generate custom launcher icons otomatis dari logo asli website (<img>, favicon, kotak monogram navbar, SVG brand, atau monogram HD)
         if (extension_loaded('gd')) {
-            $iconEntries = app(AndroidIconGenerator::class)->generateApkIconEntries($workspacePublicDir, $appName, $logs);
+            $iconEntries = app(AndroidIconGenerator::class)->generateApkIconEntries($workspacePublicDir, $appName, $logs, $explicitIconPath);
             foreach ($iconEntries as $iconPath => $pngBytes) {
                 $entries[$iconPath] = $pngBytes;
             }
