@@ -57,6 +57,7 @@ class WorkspaceChatController extends Controller
         $wildcardEnabled = $provisioner->isRealSubdomainEnabled($requestHost);
         $baseDomain = $provisioner->getRootDomain($requestHost);
         $serverIp = $provisioner->getServerPublicIp($requestHost, $project);
+        $serverNameservers = $provisioner->getServerNameservers($requestHost);
         $liveUrl = $provisioner->getProjectLiveUrl($project, $requestHost);
         $displayDomain = $provisioner->getProjectDisplayDomain($project, $requestHost);
 
@@ -66,6 +67,7 @@ class WorkspaceChatController extends Controller
             'initialFiles' => $initialFiles,
             'baseDomain' => $baseDomain,
             'serverIp' => $serverIp,
+            'serverNameservers' => $serverNameservers,
             'previewUrl' => $previewUrl,
             'liveUrl' => $liveUrl,
             'displayDomain' => $displayDomain,

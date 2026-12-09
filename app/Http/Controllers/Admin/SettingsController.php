@@ -615,6 +615,8 @@ class SettingsController extends Controller
             'cpanel_username' => 'nullable|string|max:100',
             'cpanel_api_token' => 'nullable|string|max:255',
             'cpanel_document_root' => 'nullable|string|max:190',
+            'nameserver_1' => 'nullable|string|max:190',
+            'nameserver_2' => 'nullable|string|max:190',
         ]);
 
         if ($validated['mode'] === 'subdomain_cpanel') {

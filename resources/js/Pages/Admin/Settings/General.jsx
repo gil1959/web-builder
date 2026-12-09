@@ -154,6 +154,8 @@ export default function General({
         cpanel_username: initSubdomain.cpanel_username || '',
         cpanel_api_token: initSubdomain.cpanel_api_token || '',
         cpanel_document_root: initSubdomain.cpanel_document_root || 'public_html',
+        nameserver_1: initSubdomain.nameserver_1 || '',
+        nameserver_2: initSubdomain.nameserver_2 || '',
     });
     const [savingSubdomain, setSavingSubdomain] = useState(false);
     const [testingCpanel, setTestingCpanel] = useState(false);
@@ -511,7 +513,19 @@ export default function General({
                 cpanel_username: subdomainCfg.cpanel_username,
                 cpanel_api_token: subdomainCfg.cpanel_api_token,
             });
-            setCpanelTestResult({ type: 'success', text: res.data.message, domains: res.data.domains || [] });
+            setCpanelTestResult({
+                type: 'success',
+                text: res.data.message,
+                domains: res.data.domains || [],
+                nameservers: res.data.nameservers || [],
+            });
+            if (Array.isArray(res.data?.nameservers) && res.data.nameservers.length > 0) {
+                setSubdomainCfg((prev) => ({
+                    ...prev,
+                    nameserver_1: prev.nameserver_1 || res.data.nameservers[0] || '',
+                    nameserver_2: prev.nameserver_2 || res.data.nameservers[1] || '',
+                }));
+            }
         } catch (err) {
             setCpanelTestResult({ type: 'error', text: err.response?.data?.message || 'Gagal terhubung ke cPanel UAPI.' });
         } finally {
@@ -1721,6 +1735,36 @@ export default function General({
                                                 className="w-full p-2.5 bg-white border border-slate-300 rounded-button font-mono text-slate-900"
                                             />
                                         </div>
+                                    </div>
+
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-200/80">
+                                        <div>
+                                            <label className="block font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                                                Nameserver 1 (NS1) untuk Custom Domain
+                                            </label>
+                                            <input
+                                                type="text"
+                                                value={subdomainCfg.nameserver_1}
+                                                onChange={(e) => setSubdomainCfg({ ...subdomainCfg, nameserver_1: e.target.value })}
+                                                placeholder="contoh: ns1.hostinganda.com (otomatis terdeteksi dari cPanel)"
+                                                className="w-full p-2.5 bg-white border border-slate-300 rounded-button font-mono text-slate-900"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="block font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                                                Nameserver 2 (NS2) untuk Custom Domain
+                                            </label>
+                                            <input
+                                                type="text"
+                                                value={subdomainCfg.nameserver_2}
+                                                onChange={(e) => setSubdomainCfg({ ...subdomainCfg, nameserver_2: e.target.value })}
+                                                placeholder="contoh: ns2.hostinganda.com (otomatis terdeteksi dari cPanel)"
+                                                className="w-full p-2.5 bg-white border border-slate-300 rounded-button font-mono text-slate-900"
+                                            />
+                                        </div>
+                                        <p className="sm:col-span-2 text-[11px] text-slate-500">
+                                            Digunakan sebagai panduan ganti Nameserver di pop-up Custom Domain pengguna agar cPanel dapat mendaftarkan domain kustom dan menerbitkan SSL AutoSSL otomatis. Kosongkan jika ingin sistem mendeteksi NS langsung dari Zona DNS cPanel Anda.
+                                        </p>
                                     </div>
                                 </div>
                             )}

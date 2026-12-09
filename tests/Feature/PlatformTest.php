@@ -3799,4 +3799,104 @@ MD;
             \Illuminate\Support\Facades\File::deleteDirectory($baseTmp);
         }
     }
+
+    public function test_custom_domain_detects_cpanel_nameservers_and_guides_user_on_ns_mismatch(): void
+    {
+        $admin = User::where('role', 'admin')->first();
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro']);
+
+        $settings = app(\App\Services\SiteSettingService::class);
+        $prevGroup = $settings->getGroup('hosting_subdomain', []);
+
+        $subdomain = 'tcdns' . substr(uniqid(), -5);
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Proclip Demo',
+            'subdomain' => $subdomain,
+            'description' => 'Uji deteksi NS dari cPanel dan pesan panduan NS mismatch.',
+            'tech_stack' => 'laravel',
+            'storage_path' => config('ai_agent.workspaces_root') . '/' . $subdomain,
+            'status' => 'active',
+        ]);
+
+        try {
+            // 1. Uji auto-deteksi NS dari cPanel UAPI DNS/parse_zone ketika admin belum isi manual
+            $settings->setGroup('hosting_subdomain', [
+                'mode' => 'subdomain_cpanel',
+                'root_domain' => 'app.sividev.com',
+                'cpanel_host' => '127.0.0.1',
+                'cpanel_port' => '2083',
+                'cpanel_username' => 'appsividev',
+                'cpanel_api_token' => \Illuminate\Support\Facades\Crypt::encryptString('TEST_TOKEN_NS'),
+                'cpanel_document_root' => 'public_html',
+                'nameserver_1' => '',
+                'nameserver_2' => '',
+            ]);
+            \Illuminate\Support\Facades\Cache::forget('cpanel_detected_nameservers');
+
+            \Illuminate\Support\Facades\Http::fake(function ($request) {
+                $url = $request->url();
+                if (str_contains($url, '/execute/DNS/parse_zone')) {
+                    return \Illuminate\Support\Facades\Http::response([
+                        'status' => 1,
+                        'data' => [
+                            ['record_type' => 'NS', 'data_b64' => [base64_encode('ns1.serverhosting.id.')]],
+                            ['record_type' => 'NS', 'data_b64' => [base64_encode('ns2.serverhosting.id.')]],
+                        ],
+                    ], 200);
+                }
+                if (str_contains($url, 'cpanel_jsonapi_module=Park') || str_contains($url, 'cpanel_jsonapi_module=AddonDomain')) {
+                    return \Illuminate\Support\Facades\Http::response([
+                        'cpanelresult' => [
+                            'error' => '(XID mfd7mt) The nameservers for "proclip.my.id" (103.25.222.114 and 103.229.72.219) are not associated with this server.',
+                            'data' => [['result' => 0]],
+                        ],
+                    ], 200);
+                }
+                return \Illuminate\Support\Facades\Http::response(['status' => 1], 200);
+            });
+
+            $provisioner = app(\App\Services\Hosting\SubdomainProvisioner::class);
+            $detected = $provisioner->getServerNameservers();
+            $this->assertEquals(['ns1.serverhosting.id', 'ns2.serverhosting.id'], $detected);
+
+            // 2. Ketika cPanel menolak karena NS belum diganti, verifikasi harus mengembalikan status pending + panduan NS1/NS2 eksak
+            $saveResp = $this->actingAs($user)->postJson("/projects/{$project->id}/custom-domain", [
+                'custom_domain' => 'proclip.my.id',
+            ]);
+
+            $saveResp->assertStatus(200)
+                ->assertJson([
+                    'status' => 'success',
+                    'custom_domain' => 'proclip.my.id',
+                    'custom_domain_verified' => false,
+                ]);
+
+            $dns = $saveResp->json('dns');
+            $this->assertEquals('pending', $dns['status'] ?? '');
+            $this->assertTrue((bool) ($dns['nameserver_mismatch'] ?? false));
+            $this->assertStringContainsString('ns1.serverhosting.id', (string) ($dns['message'] ?? ''));
+            $this->assertStringContainsString('ns2.serverhosting.id', (string) ($dns['message'] ?? ''));
+
+            // 3. Admin dapat menyimpan NS1 & NS2 manual lewat endpoint Pengaturan Subdomain
+            $admResp = $this->actingAs($admin)->postJson('/admin/settings/general/subdomain', [
+                'mode' => 'subdomain_cpanel',
+                'root_domain' => 'app.sividev.com',
+                'cpanel_host' => '127.0.0.1',
+                'cpanel_port' => 2083,
+                'cpanel_username' => 'appsividev',
+                'cpanel_document_root' => 'public_html',
+                'nameserver_1' => 'NS1.KUSTOM.ID.',
+                'nameserver_2' => 'NS2.KUSTOM.ID.',
+            ]);
+            $admResp->assertStatus(200);
+            $this->assertEquals(['ns1.kustom.id', 'ns2.kustom.id'], $provisioner->getServerNameservers());
+        } finally {
+            $settings->setGroup('hosting_subdomain', $prevGroup);
+            \Illuminate\Support\Facades\Cache::forget('cpanel_detected_nameservers');
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+        }
+    }
 }

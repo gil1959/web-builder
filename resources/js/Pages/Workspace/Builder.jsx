@@ -43,6 +43,7 @@ export default function Builder({
     initialFiles = [],
     baseDomain = '',
     serverIp = '',
+    serverNameservers = [],
     previewUrl: initialPreviewUrl = '',
     liveUrl: initialLiveUrl = '',
     displayDomain: initialDisplayDomain = '',
@@ -1413,120 +1414,213 @@ export default function Builder({
                                 </div>
                             </form>
 
-                            {/* Panduan Rinci Setup DNS (Tabel Sangat Jelas) */}
-                            <div className="p-4 bg-slate-50 rounded-[12px] border border-slate-200 space-y-3">
+                            {/* Panduan Langkah Nyata Menghubungkan Domain Kustom (Ganti Nameserver + DNS) */}
+                            <div className="p-4 bg-slate-50 rounded-[12px] border border-slate-200 space-y-3.5">
                                 <div className="flex items-center justify-between border-b border-slate-200 pb-2">
                                     <span className="font-bold text-slate-800 uppercase tracking-wider flex items-center space-x-1.5">
                                         <Globe className="w-4 h-4 text-honk-blue" />
-                                        <span>Konfigurasi DNS Manager (Cloudflare / Niagahoster / Namecheap)</span>
+                                        <span>Panduan Langkah Menghubungkan Domain Kustom</span>
                                     </span>
-                                    <span className="text-[10px] bg-blue-100 text-honk-blue px-2 py-0.5 rounded font-bold uppercase">
-                                        Pilih Salah Satu
+                                    <span className="text-[10px] bg-emerald-100 text-emerald-700 px-2 py-0.5 rounded font-bold uppercase">
+                                        SSL HTTPS Otomatis
                                     </span>
                                 </div>
 
-                                <p className="text-[11px] text-slate-600 leading-relaxed">
-                                    Buka panel DNS pada penyedia domain Anda, lalu tambahkan salah satu catatan DNS berikut sesuai format domain yang Anda inginkan:
-                                </p>
+                                {/* LANGKAH 1: WAJIB GANTI NAMESERVER (NS) DI REGISTRAR */}
+                                <div className="p-3 bg-white rounded-[10px] border border-blue-200/90 space-y-2.5">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <div className="flex items-center space-x-2">
+                                            <span className="w-5 h-5 rounded-full bg-honk-blue text-white font-extrabold text-[11px] flex items-center justify-center flex-shrink-0">
+                                                1
+                                            </span>
+                                            <span className="font-bold text-slate-900 text-xs">
+                                                Ganti Nameserver (NS) di Penyedia Domain Anda (Wajib)
+                                            </span>
+                                        </div>
+                                        <span className="text-[10px] bg-blue-50 text-honk-blue border border-blue-200 px-2 py-0.5 rounded font-bold uppercase flex-shrink-0">
+                                            Direkomendasikan
+                                        </span>
+                                    </div>
 
-                                {/* Tabel Opsi 1: Root Domain (Apex) */}
-                                <div className="space-y-1.5">
-                                    <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
-                                        <span>Opsi 1: Untuk Domain Utama (contoh: <code>tokoanda.com</code>)</span>
-                                        <span className="text-[10px] text-slate-500 font-normal">Gunakan Rekord A</span>
-                                    </div>
-                                    <div className="border border-slate-200 rounded-[8px] overflow-hidden bg-white">
-                                        <table className="w-full text-left font-mono text-[11px]">
-                                            <thead className="bg-slate-100 text-slate-600 font-bold uppercase text-[10px]">
-                                                <tr>
-                                                    <th className="p-2">Type</th>
-                                                    <th className="p-2">Name / Host</th>
-                                                    <th className="p-2">Target / Value</th>
-                                                    <th className="p-2">TTL</th>
-                                                    <th className="p-2 text-right">Aksi</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody className="divide-y divide-slate-100 text-slate-800">
-                                                <tr>
-                                                    <td className="p-2 font-bold text-honk-blue">A</td>
-                                                    <td className="p-2 font-bold">@</td>
-                                                    <td className="p-2 text-slate-900 font-bold">{serverIp || 'Gunakan CNAME di bawah'}</td>
-                                                    <td className="p-2 text-slate-500">Auto (3600)</td>
-                                                    <td className="p-2 text-right">
-                                                        {serverIp ? (
-                                                            <button
-                                                                type="button"
-                                                                onClick={() => copyToClipboard(serverIp, 'ip_root')}
-                                                                className="p-1 px-2 rounded bg-slate-100 hover:bg-blue-50 hover:text-honk-blue transition text-[10px] font-sans font-semibold inline-flex items-center space-x-1"
-                                                            >
-                                                                {copiedField === 'ip_root' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
-                                                                <span>{copiedField === 'ip_root' ? 'Disalin' : 'Salin IP'}</span>
-                                                            </button>
-                                                        ) : (
-                                                            <span className="text-[10px] text-slate-400 font-sans">Otomatis di Produksi</span>
-                                                        )}
-                                                    </td>
-                                                </tr>
-                                            </tbody>
-                                        </table>
-                                    </div>
-                                </div>
+                                    <ol className="list-decimal list-inside text-[11px] text-slate-600 space-y-1 leading-relaxed pl-1">
+                                        <li>
+                                            Login ke panel penyedia domain Anda (Niagahoster, Rumahweb, DomaiNesia, IDCloudHost, Namecheap, dll.).
+                                        </li>
+                                        <li>
+                                            Pilih domain Anda, buka menu <strong>Nameservers / Pengaturan DNS</strong>, lalu pilih <strong>Custom Nameservers (Nameserver Kustom)</strong>.
+                                        </li>
+                                        <li>
+                                            Hapus Nameserver lama, lalu masukkan <strong>Nameserver server kami</strong> di bawah ini dan klik <strong>Simpan</strong>:
+                                        </li>
+                                    </ol>
 
-                                {/* Tabel Opsi 2: Subdomain / CNAME */}
-                                <div className="space-y-1.5 pt-1">
-                                    <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
-                                        <span>Opsi 2: Untuk Subdomain (contoh: <code>app.tokoanda.com</code> atau <code>www.tokoanda.com</code>)</span>
-                                        <span className="text-[10px] text-slate-500 font-normal">Gunakan CNAME</span>
-                                    </div>
-                                    <div className="border border-slate-200 rounded-[8px] overflow-hidden bg-white">
-                                        <table className="w-full text-left font-mono text-[11px]">
-                                            <thead className="bg-slate-100 text-slate-600 font-bold uppercase text-[10px]">
-                                                <tr>
-                                                    <th className="p-2">Type</th>
-                                                    <th className="p-2">Name / Host</th>
-                                                    <th className="p-2">Target / Value</th>
-                                                    <th className="p-2">TTL</th>
-                                                    <th className="p-2 text-right">Aksi</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody className="divide-y divide-slate-100 text-slate-800">
-                                                <tr>
-                                                    <td className="p-2 font-bold text-purple-600">CNAME</td>
-                                                    <td className="p-2 font-bold">
-                                                        {(() => {
-                                                            const clean = (customDomainInput || '').trim().replace(/^https?:\/\//i, '').split('/')[0];
-                                                            const parts = clean.split('.').filter(Boolean);
-                                                            if (parts.length >= 3) return parts[0];
-                                                            return 'www';
-                                                        })()}
-                                                    </td>
-                                                    <td className="p-2 text-slate-900 font-bold">{project.subdomain}.{baseDomain || 'domainanda.com'}</td>
-                                                    <td className="p-2 text-slate-500">Auto (3600)</td>
-                                                    <td className="p-2 text-right">
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => copyToClipboard(`${project.subdomain}.${baseDomain || 'domainanda.com'}`, 'cname_target')}
-                                                            className="p-1 px-2 rounded bg-slate-100 hover:bg-blue-50 hover:text-honk-blue transition text-[10px] font-sans font-semibold inline-flex items-center space-x-1"
-                                                        >
-                                                            {copiedField === 'cname_target' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
-                                                            <span>{copiedField === 'cname_target' ? 'Disalin' : 'Salin Target'}</span>
-                                                        </button>
-                                                    </td>
-                                                </tr>
-                                            </tbody>
-                                        </table>
-                                    </div>
-                                </div>
+                                    {serverNameservers && serverNameservers.length > 0 ? (
+                                        <div className="border border-slate-200 rounded-[8px] overflow-hidden bg-slate-50/70">
+                                            <table className="w-full text-left font-mono text-[11px]">
+                                                <thead className="bg-slate-100 text-slate-600 font-bold uppercase text-[10px]">
+                                                    <tr>
+                                                        <th className="p-2">Nameserver</th>
+                                                        <th className="p-2">Alamat Server (Value)</th>
+                                                        <th className="p-2 text-right">Aksi</th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody className="divide-y divide-slate-200/80 text-slate-800 bg-white">
+                                                    {serverNameservers.map((ns, idx) => (
+                                                        <tr key={ns}>
+                                                            <td className="p-2 font-bold text-honk-blue">Nameserver {idx + 1} (NS{idx + 1})</td>
+                                                            <td className="p-2 text-slate-900 font-bold">{ns}</td>
+                                                            <td className="p-2 text-right">
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => copyToClipboard(ns, `ns_${idx}`)}
+                                                                    className="p-1 px-2 rounded bg-slate-100 hover:bg-blue-50 hover:text-honk-blue transition text-[10px] font-sans font-semibold inline-flex items-center space-x-1"
+                                                                >
+                                                                    {copiedField === `ns_${idx}` ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                                                                    <span>{copiedField === `ns_${idx}` ? 'Disalin' : `Salin NS${idx + 1}`}</span>
+                                                                </button>
+                                                            </td>
+                                                        </tr>
+                                                    ))}
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                    ) : (
+                                        <div className="p-2.5 rounded-[8px] bg-amber-50 border border-amber-200 text-amber-800 text-[11px] leading-relaxed">
+                                            Nameserver server belum diatur di Pengaturan Admin. Admin dapat mengisi <strong>Nameserver 1 &amp; Nameserver 2</strong> di menu <strong>Pengaturan Umum -&gt; Subdomain &amp; Hosting</strong> agar otomatis tampil di sini.
+                                        </div>
+                                    )}
 
-                                <div className="p-2.5 bg-amber-50 rounded-[8px] border border-amber-200 text-amber-800 text-[11px] space-y-1">
-                                    <p className="font-bold flex items-center space-x-1">
-                                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600 flex-shrink-0" />
-                                        <span>Catatan Penting Pengguna Cloudflare:</span>
-                                    </p>
-                                    <p className="leading-relaxed">
-                                        Pastikan <strong>Proxy Status</strong> diatur ke <strong>DNS Only (Awan Abu-abu)</strong> saat menghubungkan pertama kali agar server kami dapat menerbitkan sertifikat SSL otomatis (Let's Encrypt On-Demand TLS).
+                                    <p className="text-[11px] text-slate-500 leading-relaxed">
+                                        Setelah mengganti Nameserver di registrar, tunggu propagasi <strong>15–60 menit</strong>. Anda <strong>tidak perlu</strong> menambahkan Record A secara manual — server akan membuatkan catatan DNS &amp; SSL HTTPS secara otomatis saat verifikasi berhasil.
                                     </p>
                                 </div>
+
+                                {/* LANGKAH 2: VERIFIKASI & AKTIVASI OTOMATIS */}
+                                <div className="p-3 bg-white rounded-[10px] border border-slate-200 space-y-1.5">
+                                    <div className="flex items-center space-x-2">
+                                        <span className="w-5 h-5 rounded-full bg-emerald-600 text-white font-extrabold text-[11px] flex items-center justify-center flex-shrink-0">
+                                            2
+                                        </span>
+                                        <span className="font-bold text-slate-900 text-xs">
+                                            Simpan Domain &amp; Klik Verifikasi di Bawah
+                                        </span>
+                                    </div>
+                                    <p className="text-[11px] text-slate-600 leading-relaxed pl-7">
+                                        Masukkan nama domain Anda pada kolom di atas lalu klik <strong>Simpan Domain</strong>. Setelah Nameserver selesai propagasi, klik tombol <strong>Verifikasi &amp; Aktifkan Domain Sekarang</strong>. Sistem akan otomatis mendaftarkan domain Anda ke server dan menerbitkan sertifikat SSL HTTPS dalam 1–3 menit.
+                                    </p>
+                                </div>
+
+                                {/* OPSI TAMBAHAN: DNS RECORD A & CNAME (JIKA MEMAKAI DNS MANAGER EKSTERNAL / CLOUDFLARE) */}
+                                <details className="rounded-[10px] border border-slate-200 bg-white overflow-hidden">
+                                    <summary className="px-3 py-2.5 cursor-pointer text-[11px] font-bold text-slate-700 hover:bg-slate-50 select-none flex items-center justify-between">
+                                        <span>Opsi Alternatif: Catatan DNS Record A &amp; CNAME (Khusus Pengguna Cloudflare / DNS Eksternal)</span>
+                                        <span className="text-[10px] text-slate-400 font-normal">Klik untuk buka</span>
+                                    </summary>
+                                    <div className="p-3 pt-1 space-y-3 border-t border-slate-100">
+                                        <p className="text-[11px] text-slate-600 leading-relaxed">
+                                            Gunakan tabel DNS ini hanya jika domain Anda dikelola lewat DNS Manager eksternal (misal Cloudflare setelah domain terdaftar di server) atau jika server hosting mengizinkan remote domain:
+                                        </p>
+
+                                        {/* Tabel Opsi 1: Root Domain (Apex) */}
+                                        <div className="space-y-1">
+                                            <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
+                                                <span>Domain Utama (contoh: <code>tokoanda.com</code>)</span>
+                                                <span className="text-[10px] text-slate-500 font-normal">Rekord A</span>
+                                            </div>
+                                            <div className="border border-slate-200 rounded-[8px] overflow-hidden bg-white">
+                                                <table className="w-full text-left font-mono text-[11px]">
+                                                    <thead className="bg-slate-100 text-slate-600 font-bold uppercase text-[10px]">
+                                                        <tr>
+                                                            <th className="p-2">Type</th>
+                                                            <th className="p-2">Name / Host</th>
+                                                            <th className="p-2">Target / Value</th>
+                                                            <th className="p-2">TTL</th>
+                                                            <th className="p-2 text-right">Aksi</th>
+                                                        </tr>
+                                                    </thead>
+                                                    <tbody className="divide-y divide-slate-100 text-slate-800">
+                                                        <tr>
+                                                            <td className="p-2 font-bold text-honk-blue">A</td>
+                                                            <td className="p-2 font-bold">@</td>
+                                                            <td className="p-2 text-slate-900 font-bold">{serverIp || 'Gunakan Nameserver di atas'}</td>
+                                                            <td className="p-2 text-slate-500">Auto (3600)</td>
+                                                            <td className="p-2 text-right">
+                                                                {serverIp ? (
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => copyToClipboard(serverIp, 'ip_root')}
+                                                                        className="p-1 px-2 rounded bg-slate-100 hover:bg-blue-50 hover:text-honk-blue transition text-[10px] font-sans font-semibold inline-flex items-center space-x-1"
+                                                                    >
+                                                                        {copiedField === 'ip_root' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                                                                        <span>{copiedField === 'ip_root' ? 'Disalin' : 'Salin IP'}</span>
+                                                                    </button>
+                                                                ) : (
+                                                                    <span className="text-[10px] text-slate-400 font-sans">Otomatis di Produksi</span>
+                                                                )}
+                                                            </td>
+                                                        </tr>
+                                                    </tbody>
+                                                </table>
+                                            </div>
+                                        </div>
+
+                                        {/* Tabel Opsi 2: Subdomain / CNAME */}
+                                        <div className="space-y-1">
+                                            <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
+                                                <span>Subdomain (contoh: <code>app.tokoanda.com</code> atau <code>www.tokoanda.com</code>)</span>
+                                                <span className="text-[10px] text-slate-500 font-normal">CNAME</span>
+                                            </div>
+                                            <div className="border border-slate-200 rounded-[8px] overflow-hidden bg-white">
+                                                <table className="w-full text-left font-mono text-[11px]">
+                                                    <thead className="bg-slate-100 text-slate-600 font-bold uppercase text-[10px]">
+                                                        <tr>
+                                                            <th className="p-2">Type</th>
+                                                            <th className="p-2">Name / Host</th>
+                                                            <th className="p-2">Target / Value</th>
+                                                            <th className="p-2">TTL</th>
+                                                            <th className="p-2 text-right">Aksi</th>
+                                                        </tr>
+                                                    </thead>
+                                                    <tbody className="divide-y divide-slate-100 text-slate-800">
+                                                        <tr>
+                                                            <td className="p-2 font-bold text-purple-600">CNAME</td>
+                                                            <td className="p-2 font-bold">
+                                                                {(() => {
+                                                                    const clean = (customDomainInput || '').trim().replace(/^https?:\/\//i, '').split('/')[0];
+                                                                    const parts = clean.split('.').filter(Boolean);
+                                                                    if (parts.length >= 3) return parts[0];
+                                                                    return 'www';
+                                                                })()}
+                                                            </td>
+                                                            <td className="p-2 text-slate-900 font-bold">{project.subdomain}.{baseDomain || 'domainanda.com'}</td>
+                                                            <td className="p-2 text-slate-500">Auto (3600)</td>
+                                                            <td className="p-2 text-right">
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => copyToClipboard(`${project.subdomain}.${baseDomain || 'domainanda.com'}`, 'cname_target')}
+                                                                    className="p-1 px-2 rounded bg-slate-100 hover:bg-blue-50 hover:text-honk-blue transition text-[10px] font-sans font-semibold inline-flex items-center space-x-1"
+                                                                >
+                                                                    {copiedField === 'cname_target' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                                                                    <span>{copiedField === 'cname_target' ? 'Disalin' : 'Salin Target'}</span>
+                                                                </button>
+                                                            </td>
+                                                        </tr>
+                                                    </tbody>
+                                                </table>
+                                            </div>
+                                        </div>
+
+                                        <div className="p-2.5 bg-amber-50 rounded-[8px] border border-amber-200 text-amber-800 text-[11px] space-y-1">
+                                            <p className="font-bold flex items-center space-x-1">
+                                                <AlertTriangle className="w-3.5 h-3.5 text-amber-600 flex-shrink-0" />
+                                                <span>Catatan Pengguna Cloudflare:</span>
+                                            </p>
+                                            <p className="leading-relaxed">
+                                                Pastikan <strong>Proxy Status</strong> diatur ke <strong>DNS Only (Awan Abu-abu)</strong> saat verifikasi pertama agar sertifikat SSL Let's Encrypt otomatis bisa diterbitkan.
+                                            </p>
+                                        </div>
+                                    </div>
+                                </details>
                             </div>
 
                             {/* Tombol Uji & Verifikasi Status DNS */}
@@ -1598,6 +1692,11 @@ export default function Builder({
                                         )}
                                         <span className="leading-relaxed">{dnsVerificationResult.message}</span>
                                     </div>
+                                    {dnsVerificationResult.resolved_nameservers && dnsVerificationResult.resolved_nameservers.length > 0 && (
+                                        <p className="font-mono text-[11px] text-slate-600">
+                                            Nameserver Terdeteksi: {dnsVerificationResult.resolved_nameservers.join(', ')}
+                                        </p>
+                                    )}
                                     {dnsVerificationResult.resolved_ips && dnsVerificationResult.resolved_ips.length > 0 && (
                                         <p className="font-mono text-[11px] text-slate-600">
                                             Record A Terdeteksi: {dnsVerificationResult.resolved_ips.join(', ')}

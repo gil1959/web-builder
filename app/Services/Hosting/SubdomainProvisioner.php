@@ -4,6 +4,7 @@ namespace App\Services\Hosting;
 
 use App\Models\Project;
 use App\Services\SiteSettingService;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -103,6 +104,8 @@ class SubdomainProvisioner
             'cpanel_username' => trim((string) ($saved['cpanel_username'] ?? '')),
             'cpanel_api_token' => trim($decryptedToken),
             'cpanel_document_root' => $docRoot,
+            'nameserver_1' => $this->normalizeDomain($saved['nameserver_1'] ?? ''),
+            'nameserver_2' => $this->normalizeDomain($saved['nameserver_2'] ?? ''),
         ];
     }
 
@@ -120,6 +123,8 @@ class SubdomainProvisioner
             'cpanel_api_token' => $hasToken ? '••••••••' : '',
             'has_cpanel_token' => $hasToken,
             'cpanel_document_root' => $cfg['cpanel_document_root'],
+            'nameserver_1' => $cfg['nameserver_1'],
+            'nameserver_2' => $cfg['nameserver_2'],
         ];
     }
 
@@ -136,6 +141,8 @@ class SubdomainProvisioner
         $cpanelPort = max(1, (int) ($input['cpanel_port'] ?? 2083));
         $cpanelUser = trim((string) ($input['cpanel_username'] ?? ''));
         $docRoot = trim((string) ($input['cpanel_document_root'] ?? 'public_html')) ?: 'public_html';
+        $ns1 = $this->normalizeDomain($input['nameserver_1'] ?? ($existing['nameserver_1'] ?? ''));
+        $ns2 = $this->normalizeDomain($input['nameserver_2'] ?? ($existing['nameserver_2'] ?? ''));
 
         $storedToken = (string) ($existing['cpanel_api_token'] ?? '');
         $incomingToken = trim((string) ($input['cpanel_api_token'] ?? ''));
@@ -151,7 +158,11 @@ class SubdomainProvisioner
             'cpanel_username' => $cpanelUser,
             'cpanel_api_token' => $storedToken,
             'cpanel_document_root' => $docRoot,
+            'nameserver_1' => $ns1,
+            'nameserver_2' => $ns2,
         ]);
+
+        Cache::forget('cpanel_detected_nameservers');
 
         return $this->getPublicConfig();
     }
@@ -324,6 +335,126 @@ class SubdomainProvisioner
         return $ips[0] ?? '';
     }
 
+    /**
+     * Mengembalikan daftar Nameserver (NS1, NS2) resmi milik server cPanel/hosting.
+     * Prioritas: (1) Konfigurasi Admin, (2) Deteksi otomatis dari Zona DNS lokal cPanel UAPI, (3) Lookup DNS NS domain induk.
+     *
+     * @return array<int, string>
+     */
+    public function getServerNameservers(?string $requestHost = null): array
+    {
+        $cfg = $this->getConfig($requestHost);
+        $configured = array_values(array_unique(array_filter([
+            $cfg['nameserver_1'] ?? '',
+            $cfg['nameserver_2'] ?? '',
+        ])));
+        if (!empty($configured)) {
+            return $configured;
+        }
+
+        // Deteksi otomatis dari cPanel UAPI DNS/parse_zone (di-cache 1 jam agar cepat)
+        if ($cfg['cpanel_host'] !== '' && $cfg['cpanel_username'] !== '' && $cfg['cpanel_api_token'] !== '') {
+            $cacheKey = 'cpanel_detected_nameservers';
+            $cached = Cache::get($cacheKey);
+            if (is_array($cached) && !empty($cached)) {
+                return $cached;
+            }
+
+            $detected = $this->fetchNameserversFromCpanelZone($cfg);
+            if (!empty($detected)) {
+                Cache::put($cacheKey, $detected, now()->addHour());
+                return $detected;
+            }
+        }
+
+        // Fallback: lookup DNS NS milik domain induk (lewati NS Cloudflare bila mode cPanel aktif)
+        $rootDomain = $cfg['root_domain'] ?? '';
+        if ($rootDomain !== '' && !in_array($rootDomain, ['localhost', '127.0.0.1'], true)) {
+            $nsRecords = @dns_get_record($rootDomain, DNS_NS) ?: [];
+            $found = [];
+            foreach ($nsRecords as $rec) {
+                $target = $this->normalizeDomain((string) ($rec['target'] ?? ''));
+                if ($target !== '' && !str_ends_with($target, '.ns.cloudflare.com') && !in_array($target, $found, true)) {
+                    $found[] = $target;
+                }
+            }
+            if (!empty($found)) {
+                sort($found);
+                return array_slice($found, 0, 4);
+            }
+        }
+
+        return [];
+    }
+
+    /**
+     * Membaca record NS resmi server dari cPanel UAPI DNS/parse_zone (selalu menampilkan NS hosting asli
+     * meskipun domain induk memakai Cloudflare di sisi luar).
+     *
+     * @param  array<string, mixed>  $cfg
+     * @return array<int, string>
+     */
+    public function fetchNameserversFromCpanelZone(array $cfg): array
+    {
+        $zone = $this->normalizeDomain((string) ($cfg['root_domain'] ?? ''));
+        if ($zone === '' || in_array($zone, ['localhost', '127.0.0.1'], true)) {
+            return [];
+        }
+
+        try {
+            $endpoint = "https://{$cfg['cpanel_host']}:{$cfg['cpanel_port']}/execute/DNS/parse_zone";
+            $response = Http::withoutVerifying()
+                ->withHeaders([
+                    'Authorization' => "cpanel {$cfg['cpanel_username']}:{$cfg['cpanel_api_token']}",
+                ])
+                ->withOptions([
+                    'force_ip_resolve' => 'v4',
+                    'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
+                ])
+                ->timeout(10)
+                ->get($endpoint, ['zone' => $zone]);
+
+            if (!$response->successful()) {
+                return [];
+            }
+
+            $json = $response->json();
+            if (!is_array($json) || (int) ($json['status'] ?? 0) !== 1) {
+                return [];
+            }
+
+            $nsList = [];
+            foreach ((array) ($json['data'] ?? []) as $row) {
+                if (strtoupper((string) ($row['record_type'] ?? '')) !== 'NS') {
+                    continue;
+                }
+                $rawTargets = [];
+                if (!empty($row['data_b64']) && is_array($row['data_b64'])) {
+                    foreach ($row['data_b64'] as $b64) {
+                        $dec = base64_decode((string) $b64, true);
+                        if (is_string($dec) && $dec !== '') {
+                            $rawTargets[] = $dec;
+                        }
+                    }
+                } elseif (!empty($row['data']) && is_array($row['data'])) {
+                    $rawTargets = $row['data'];
+                }
+
+                foreach ($rawTargets as $t) {
+                    $cleanNs = $this->normalizeDomain((string) $t);
+                    if ($cleanNs !== '' && !in_array($cleanNs, $nsList, true)) {
+                        $nsList[] = $cleanNs;
+                    }
+                }
+            }
+
+            sort($nsList);
+            return array_slice($nsList, 0, 4);
+        } catch (\Throwable $e) {
+            return [];
+        }
+    }
+
     public function getProjectLiveUrl(Project $project, ?string $requestHost = null): string
     {
         if (!empty($project->custom_domain) && $project->custom_domain_verified) {
@@ -427,10 +558,13 @@ class SubdomainProvisioner
                 (array) ($data['sub_domains'] ?? [])
             ))));
 
+            $detectedNs = $this->fetchNameserversFromCpanelZone($cfg);
+
             return [
                 'status' => 'success',
                 'message' => 'Koneksi cPanel UAPI berhasil dan API Token valid.',
                 'domains' => $domains,
+                'nameservers' => $detectedNs,
             ];
         } catch (\Throwable $e) {
             return [

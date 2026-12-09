@@ -12,8 +12,7 @@ class CustomDomainManager
     ) {}
 
     /**
-     * Menyimpan domain kustom ke proyek, mencoba pendaftaran otomatis ke cPanel (Alias/Addon + AutoSSL),
-     * dan langsung memverifikasi DNS bila catatan DNS sudah mengarah ke server ini.
+     * Menyimpan domain kustom ke proyek, memeriksa Nameserver/DNS, dan mencoba pendaftaran otomatis ke cPanel + AutoSSL.
      *
      * @return array<string, mixed>
      */
@@ -63,13 +62,8 @@ class CustomDomainManager
             'custom_domain_verified' => false,
         ]);
 
-        // Cek DNS langsung + daftarkan ke cPanel & AutoSSL jika DNS sudah siap (atau coba best-effort)
+        // Langsung cek NS/DNS + daftarkan ke cPanel & AutoSSL bila sudah mengarah ke server ini
         $dnsResult = $this->verifyDns($project->fresh(), $requestHost);
-
-        // Jika DNS belum propagasi di sisi provider, tetap coba daftarkan di cPanel (berhasil bila WHM mengizinkan remote domain)
-        if (!($dnsResult['verified'] ?? false) && empty($dnsResult['cpanel_provision'])) {
-            $dnsResult['cpanel_provision'] = $this->provisioner->provisionCustomDomain($project->fresh(), $cleanDomain, false);
-        }
 
         return [
             'custom_domain' => $cleanDomain,
@@ -104,8 +98,8 @@ class CustomDomainManager
     }
 
     /**
-     * Memverifikasi DNS (A Record & CNAME + resolusi target CNAME) secara akurat,
-     * lalu mendaftarkan domain kustom ke cPanel (Alias/Addon) & memicu AutoSSL saat cocok.
+     * Memverifikasi Nameserver (NS), A Record, dan CNAME domain kustom,
+     * lalu mendaftarkannya otomatis ke cPanel (Alias/Addon) & memicu AutoSSL.
      *
      * @return array<string, mixed>
      */
@@ -122,28 +116,45 @@ class CustomDomainManager
 
         $baseDomain = $this->provisioner->getRootDomain($requestHost);
         $expectedIps = $this->provisioner->getServerPublicIps($requestHost, $project);
+        $expectedNameservers = $this->provisioner->getServerNameservers($requestHost);
         $expectedSubdomainTarget = strtolower("{$project->subdomain}.{$baseDomain}");
         $candidateBaseDomains = array_map('strtolower', $this->provisioner->getCandidateBaseDomains($requestHost));
 
-        $isLocal = app()->environment('local', 'testing') || empty($expectedIps);
+        $isLocal = app()->environment('local', 'testing') || (empty($expectedIps) && empty($expectedNameservers));
 
         if ($isLocal) {
-            $project->update(['custom_domain_verified' => true]);
             $cpanelProvision = $this->provisioner->provisionCustomDomain($project, $domain, true);
+            if (($cpanelProvision['status'] ?? '') === 'dns_pending') {
+                $project->update(['custom_domain_verified' => false]);
+                return $this->buildNameserverMismatchResponse(
+                    $domain,
+                    $expectedNameservers,
+                    [],
+                    $expectedIps,
+                    [],
+                    [],
+                    $cpanelProvision
+                );
+            }
+
+            $project->update(['custom_domain_verified' => true]);
 
             return [
                 'status' => 'success',
                 'verified' => true,
                 'message' => "Domain {$domain} terverifikasi dan siap digunakan.",
                 'expected_ips' => !empty($expectedIps) ? $expectedIps : ['127.0.0.1'],
+                'expected_nameservers' => $expectedNameservers,
                 'resolved_ips' => ['127.0.0.1 (Local/Testing Match)'],
                 'resolved_targets' => [$expectedSubdomainTarget],
+                'resolved_nameservers' => $expectedNameservers,
                 'cpanel_provision' => $cpanelProvision,
                 'is_local' => true,
             ];
         }
 
-        // Ambil DNS A & CNAME record secara langsung
+        // 1. Baca DNS NS, A, dan CNAME
+        $resolvedNameservers = $this->resolveDomainNameservers($domain);
         $aRecords = @dns_get_record($domain, DNS_A) ?: [];
         $cnameRecords = @dns_get_record($domain, DNS_CNAME) ?: [];
 
@@ -157,7 +168,6 @@ class CustomDomainManager
             $cnameRecords
         ))));
 
-        // Fallback gethostbynamel jika dns_get_record tidak mengembalikan A record (misal CNAME flattening / resolver OS)
         if (empty($resolvedIps)) {
             $osIps = @gethostbynamel($domain);
             if (is_array($osIps)) {
@@ -165,10 +175,14 @@ class CustomDomainManager
             }
         }
 
-        // Cek kecocokan langsung IP A Record
+        // 2. Cek kecocokan Nameserver (NS) — sangat penting saat user sudah mengganti NS di registrar
+        //    sebelum cPanel membuat zona DNS A record (memecahkan deadlock chicken-and-egg!)
+        $nsMatched = $this->nameserversMatch($resolvedNameservers, $expectedNameservers);
+
+        // 3. Cek kecocokan langsung IP A Record
         $ipMatched = !empty(array_intersect($expectedIps, $resolvedIps));
 
-        // Cek kecocokan CNAME target (mengarah ke subdomain proyek, domain induk platform, atau target yang resolve ke IP server)
+        // 4. Cek kecocokan CNAME target
         $cnameMatched = false;
         foreach ($resolvedTargets as $target) {
             if ($target === $expectedSubdomainTarget) {
@@ -188,16 +202,32 @@ class CustomDomainManager
             }
         }
 
-        if ($ipMatched || $cnameMatched) {
-            $project->update(['custom_domain_verified' => true]);
+        if ($nsMatched || $ipMatched || $cnameMatched) {
             $cpanelProvision = $this->provisioner->provisionCustomDomain($project, $domain, true);
-
             $cpanelStatus = $cpanelProvision['status'] ?? 'skipped';
+
+            // Jika server cPanel menolak karena Nameserver domain belum diganti ke NS hosting:
+            // jangan tandai terverifikasi dulu — beri panduan langkah ganti NS yang jelas!
+            if ($cpanelStatus === 'dns_pending') {
+                $project->update(['custom_domain_verified' => false]);
+                return $this->buildNameserverMismatchResponse(
+                    $domain,
+                    $expectedNameservers,
+                    $resolvedNameservers,
+                    $expectedIps,
+                    $resolvedIps,
+                    $resolvedTargets,
+                    $cpanelProvision
+                );
+            }
+
+            $project->update(['custom_domain_verified' => true]);
+
             if ($cpanelStatus === 'success') {
-                $msg = "DNS terhubung sempurna! Domain {$domain} telah didaftarkan di cPanel dan sertifikat SSL AutoSSL sedang diterbitkan (tunggu 1-3 menit hingga HTTPS aktif).";
-            } elseif ($cpanelStatus === 'error' || $cpanelStatus === 'dns_pending') {
+                $msg = "Nameserver & DNS terhubung sempurna! Domain {$domain} berhasil didaftarkan di server hosting dan sertifikat SSL HTTPS sedang diterbitkan (tunggu 1-3 menit hingga gembok HTTPS aktif).";
+            } elseif ($cpanelStatus === 'error') {
                 $cpanelErr = trim((string) ($cpanelProvision['message'] ?? ''));
-                $msg = "DNS domain {$domain} sudah mengarah ke server ini, namun pendaftaran otomatis di cPanel melaporkan: {$cpanelErr}. Pastikan domain terdaftar sebagai Alias/Addon di cPanel atau jalankan Sinkronisasi di Pengaturan Admin.";
+                $msg = "DNS domain {$domain} sudah mengarah ke server ini, namun pendaftaran otomatis cPanel melaporkan: {$cpanelErr}.";
             } else {
                 $msg = "DNS terhubung sempurna! Domain {$domain} aktif dan siap diakses.";
             }
@@ -207,31 +237,147 @@ class CustomDomainManager
                 'verified' => true,
                 'message' => $msg,
                 'expected_ips' => $expectedIps,
+                'expected_nameservers' => $expectedNameservers,
                 'resolved_ips' => $resolvedIps,
                 'resolved_targets' => $resolvedTargets,
+                'resolved_nameservers' => $resolvedNameservers,
                 'cpanel_provision' => $cpanelProvision,
             ];
         }
 
-        // Deteksi apakah user memakai Cloudflare Proxy (Orange Cloud) yang menyembunyikan IP origin server
         $looksLikeCloudflareProxy = $this->looksLikeCloudflareProxy($resolvedIps);
         $expectedIpLabel = $expectedIps[0] ?? 'IP server';
+        $nsHint = !empty($expectedNameservers)
+            ? ' Ganti Nameserver domain Anda di registrar ke: ' . implode(' dan ', array_slice($expectedNameservers, 0, 2)) . '.'
+            : '';
 
         $pendingMsg = $looksLikeCloudflareProxy
-            ? "Domain {$domain} terdeteksi memakai Cloudflare Proxy (" . implode(', ', $resolvedIps) . "). Ubah Proxy Status menjadi DNS Only (Awan Abu-abu) mengarah ke IP {$expectedIpLabel} atau CNAME {$expectedSubdomainTarget}, lalu klik Verifikasi lagi agar SSL AutoSSL bisa terbit."
-            : "DNS domain {$domain} belum mengarah ke server ini (Target IP: {$expectedIpLabel} atau CNAME: {$expectedSubdomainTarget})."
-              . (!empty($resolvedIps) ? ' IP terdeteksi saat ini: ' . implode(', ', $resolvedIps) . '.' : ' Belum ada catatan A/CNAME yang terbaca.')
-              . ' Periksa pengaturan DNS di penyedia domain Anda dan tunggu propagasi 5-15 menit.';
+            ? "Domain {$domain} terdeteksi memakai Cloudflare Proxy (" . implode(', ', $resolvedIps) . ").{$nsHint} Atau ubah Proxy Status menjadi DNS Only (Awan Abu-abu) menuju IP {$expectedIpLabel} / CNAME {$expectedSubdomainTarget}, lalu klik Verifikasi lagi."
+            : "Nameserver & DNS domain {$domain} belum mengarah ke server ini.{$nsHint}"
+              . (!empty($resolvedNameservers) ? ' Nameserver terdeteksi saat ini: ' . implode(', ', $resolvedNameservers) . '.' : '')
+              . ' Setelah mengubah Nameserver di panel registrar domain Anda, tunggu propagasi 15-60 menit lalu klik Verifikasi kembali.';
 
         return [
             'status' => 'pending',
             'verified' => false,
             'message' => $pendingMsg,
             'expected_ips' => $expectedIps,
+            'expected_nameservers' => $expectedNameservers,
             'resolved_ips' => $resolvedIps,
             'resolved_targets' => $resolvedTargets,
+            'resolved_nameservers' => $resolvedNameservers,
             'cloudflare_proxy_detected' => $looksLikeCloudflareProxy,
         ];
+    }
+
+    /**
+     * @param  array<int, string>  $expectedNameservers
+     * @param  array<int, string>  $resolvedNameservers
+     * @param  array<int, string>  $expectedIps
+     * @param  array<int, string>  $resolvedIps
+     * @param  array<int, string>  $resolvedTargets
+     * @param  array<string, mixed>  $cpanelProvision
+     * @return array<string, mixed>
+     */
+    private function buildNameserverMismatchResponse(
+        string $domain,
+        array $expectedNameservers,
+        array $resolvedNameservers,
+        array $expectedIps,
+        array $resolvedIps,
+        array $resolvedTargets,
+        array $cpanelProvision
+    ): array {
+        $nsTargetText = !empty($expectedNameservers)
+            ? implode(' dan ', array_slice($expectedNameservers, 0, 2))
+            : 'Nameserver resmi server hosting Anda (atur NS1 & NS2 di Pengaturan Admin -> Subdomain)';
+
+        $currentNsText = !empty($resolvedNameservers)
+            ? ' Nameserver yang masih aktif saat ini: ' . implode(', ', $resolvedNameservers) . '.'
+            : '';
+
+        return [
+            'status' => 'pending',
+            'verified' => false,
+            'nameserver_mismatch' => true,
+            'message' => "Server hosting mewajibkan Nameserver domain {$domain} diarahkan ke {$nsTargetText} sebelum domain bisa diaktifkan dan diterbitkan SSL otomatis.{$currentNsText} Ikuti Langkah 1 (Ganti Nameserver di registrar domain Anda), tunggu propagasi 15-60 menit, lalu klik Verifikasi Status DNS lagi.",
+            'expected_ips' => $expectedIps,
+            'expected_nameservers' => $expectedNameservers,
+            'resolved_ips' => $resolvedIps,
+            'resolved_targets' => $resolvedTargets,
+            'resolved_nameservers' => $resolvedNameservers,
+            'cpanel_provision' => $cpanelProvision,
+        ];
+    }
+
+    /**
+     * Membaca NS record domain (bila subdomain tidak punya NS sendiri, cek domain induknya).
+     *
+     * @return array<int, string>
+     */
+    private function resolveDomainNameservers(string $domain): array
+    {
+        $candidates = [$domain];
+        $parts = explode('.', $domain);
+        if (count($parts) >= 3) {
+            // Cek domain induk (misal proclip.my.id dari app.proclip.my.id, atau tokoanda.com dari www.tokoanda.com)
+            array_shift($parts);
+            $candidates[] = implode('.', $parts);
+        }
+
+        foreach ($candidates as $host) {
+            $nsRecords = @dns_get_record($host, DNS_NS) ?: [];
+            $found = [];
+            foreach ($nsRecords as $rec) {
+                $target = $this->provisioner->normalizeDomain((string) ($rec['target'] ?? ''));
+                if ($target !== '' && !in_array($target, $found, true)) {
+                    $found[] = $target;
+                }
+            }
+            if (!empty($found)) {
+                sort($found);
+                return $found;
+            }
+        }
+
+        return [];
+    }
+
+    /**
+     * Membandingkan Nameserver domain pengguna terhadap Nameserver resmi server (baik berdasarkan hostname maupun IP).
+     *
+     * @param  array<int, string>  $resolvedNs
+     * @param  array<int, string>  $expectedNs
+     */
+    private function nameserversMatch(array $resolvedNs, array $expectedNs): bool
+    {
+        if (empty($resolvedNs) || empty($expectedNs)) {
+            return false;
+        }
+
+        if (!empty(array_intersect($resolvedNs, $expectedNs))) {
+            return true;
+        }
+
+        $expectedNsIps = [];
+        foreach ($expectedNs as $ns) {
+            $ip = @gethostbyname($ns);
+            if ($ip && $ip !== $ns) {
+                $expectedNsIps[] = $ip;
+            }
+        }
+        if (empty($expectedNsIps)) {
+            return false;
+        }
+
+        foreach ($resolvedNs as $ns) {
+            $ip = @gethostbyname($ns);
+            if ($ip && $ip !== $ns && in_array($ip, $expectedNsIps, true)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
