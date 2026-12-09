@@ -39,9 +39,14 @@ class CaddyTlsVerifyController extends Controller
             }
         }
 
-        // 2. Cek jika domain adalah Custom Domain PRO terverifikasi
-        $customExists = Project::where('custom_domain', $domain)
-            ->where('custom_domain_verified', true)
+        // 2. Cek jika domain adalah Custom Domain PRO terverifikasi (termasuk varian www / non-www)
+        $bareCustom = str_starts_with($cleanDomain, 'www.') ? substr($cleanDomain, 4) : $cleanDomain;
+        $customExists = Project::where('custom_domain_verified', true)
+            ->where(function ($q) use ($cleanDomain, $bareCustom) {
+                $q->where('custom_domain', $cleanDomain)
+                    ->orWhere('custom_domain', $bareCustom)
+                    ->orWhere('custom_domain', 'www.' . $bareCustom);
+            })
             ->exists();
 
         if ($customExists) {

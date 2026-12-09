@@ -11,8 +11,8 @@ class AndroidBuildService
 {
     public function compileAndroidApp(Project $project, string $packageName, string $appName): array
     {
-        if (! $project->user->isPro()) {
-            throw new Exception("Fitur Kompilasi Berkas APK dan AAB eksklusif untuk pelanggan Paket Profesional.");
+        if (!$project->user || (!$project->user->canBuildAndroid() && !$project->user->isAdmin())) {
+            throw new Exception("Fitur Kompilasi Berkas APK dan AAB eksklusif untuk paket yang mendukung Android Build.");
         }
 
         $liveUrl = app(SubdomainProvisioner::class)->getProjectLiveUrl($project);
@@ -113,6 +113,14 @@ XML;
 </resources>
 XML;
         File::put("{$androidScaffoldDir}/android/app/src/main/res/values/strings.xml", trim($stringsXml));
+
+        // 5b. Sertakan ikon aplikasi otomatis dari logo asli web ke dalam scaffold Android Studio ZIP
+        app(AndroidIconGenerator::class)->generateResDirectoryIcons(
+            "{$androidScaffoldDir}/android/app/src/main/res",
+            "{$storagePath}/public",
+            $appName,
+            $logs
+        );
 
         $logs[] = '[Capacitor] Berkas scaffolding capacitor.config.json dan AndroidManifest.xml berhasil dibuat.';
         $logs[] = '[Capacitor] Mengalokasikan izin android.permission.INTERNET dan WebView Bridge.';
@@ -322,7 +330,7 @@ XML;
 
         // 1. Ekstrak Logo Web Pengguna & Generate Multi-density Icon Android
         $logs[] = '[Asset & Icon] Menghasilkan ikon aplikasi resmi dari logo web pengguna...';
-        $this->generateAppIcons($resDir, $storagePath, $appName);
+        $this->generateAppIcons($resDir, $storagePath, $appName, $logs);
 
         // 2. Siapkan Berkas Web (HTML/CSS/JS) ke dalam assets/www untuk WebView Instan
         $logs[] = '[WebView Engine] Mengemas kode web ke dalam bundle aset lokal aplikasi (assets/www)...';
@@ -601,134 +609,16 @@ JAVA;
 
     /**
      * Ekstrak identitas logo / warna web pengguna dan buat icon Android multi-density
+     *
+     * @param  array<int, string>  $logs
      */
-    private function generateAppIcons(string $resDir, string $storagePath, string $appName): void
+    private function generateAppIcons(string $resDir, string $storagePath, string $appName, array &$logs = []): void
     {
-        if (!extension_loaded('gd')) {
-            return;
-        }
-
-        $possibleIcons = [
-            "{$storagePath}/public/logo.png",
-            "{$storagePath}/public/logo.jpg",
-            "{$storagePath}/public/icon.png",
-            "{$storagePath}/public/favicon.png",
-            "{$storagePath}/public/apple-touch-icon.png",
-            "{$storagePath}/public/img/logo.png",
-            "{$storagePath}/public/images/logo.png",
-            "{$storagePath}/public/assets/logo.png",
-        ];
-
-        $sourceImage = null;
-        foreach ($possibleIcons as $p) {
-            if (file_exists($p) && filesize($p) > 0) {
-                $data = @file_get_contents($p);
-                if ($data) {
-                    $sourceImage = @imagecreatefromstring($data);
-                    if ($sourceImage) {
-                        break;
-                    }
-                }
-            }
-        }
-
-        $letter = strtoupper(substr(trim($appName), 0, 1)) ?: 'A';
-        $bgColor = [37, 99, 235]; // Default modern royal blue
-
-        $htmlSample = '';
-        if (file_exists("{$storagePath}/public/index.html")) {
-            $htmlSample = file_get_contents("{$storagePath}/public/index.html");
-        } elseif (file_exists("{$storagePath}/public/index.php")) {
-            $htmlSample = file_get_contents("{$storagePath}/public/index.php");
-        }
-
-        if ($htmlSample) {
-            // Cari logo berupa inisial huruf dari elemen header/navbar web
-            if (preg_match('/<div[^>]*class="[^"]*(?:w-\d+\s+h-\d+|rounded)[^"]*"[^>]*>\s*([A-Za-z0-9])\s*<\/div>/i', $htmlSample, $m)) {
-                $letter = strtoupper($m[1]);
-            }
-
-            // Ekstrak warna dominan brand dari styling web
-            if (preg_match('/(?:bg-\[#([0-9a-fA-F]{6})\]|background(?:-color)?:\s*#([0-9a-fA-F]{6}))/i', $htmlSample, $cm)) {
-                $hex = $cm[1] ?: $cm[2];
-                $bgColor = [
-                    hexdec(substr($hex, 0, 2)),
-                    hexdec(substr($hex, 2, 2)),
-                    hexdec(substr($hex, 4, 2)),
-                ];
-            } elseif (str_contains($htmlSample, 'bg-purple-') || str_contains($htmlSample, 'from-purple-')) {
-                $bgColor = [124, 58, 237];
-            } elseif (str_contains($htmlSample, 'bg-indigo-') || str_contains($htmlSample, 'from-indigo-')) {
-                $bgColor = [79, 70, 229];
-            } elseif (str_contains($htmlSample, 'bg-emerald-') || str_contains($htmlSample, 'bg-green-')) {
-                $bgColor = [16, 185, 129];
-            } elseif (str_contains($htmlSample, 'bg-amber-') || str_contains($htmlSample, 'bg-orange-')) {
-                $bgColor = [245, 158, 11];
-            } elseif (str_contains($htmlSample, 'bg-red-')) {
-                $bgColor = [239, 68, 68];
-            } elseif (str_contains($htmlSample, 'bg-blue-')) {
-                $bgColor = [37, 99, 235];
-            }
-        }
-
-        $densities = [
-            'mipmap-mdpi' => 48,
-            'mipmap-hdpi' => 72,
-            'mipmap-xhdpi' => 96,
-            'mipmap-xxhdpi' => 144,
-            'mipmap-xxxhdpi' => 192,
-        ];
-
-        foreach ($densities as $folder => $size) {
-            $targetDir = "{$resDir}/{$folder}";
-            File::ensureDirectoryExists($targetDir);
-            $targetFile = "{$targetDir}/ic_launcher.png";
-
-            $img = imagecreatetruecolor($size, $size);
-            imagesavealpha($img, true);
-            $transparent = imagecolorallocatealpha($img, 0, 0, 0, 127);
-            imagefill($img, 0, 0, $transparent);
-
-            $bg = imagecolorallocate($img, $bgColor[0], $bgColor[1], $bgColor[2]);
-            $radius = (int) ($size * 0.22);
-
-            // Bentuk Squircle / Rounded Icon Modern
-            imagefilledrectangle($img, $radius, 0, $size - $radius, $size, $bg);
-            imagefilledrectangle($img, 0, $radius, $size, $size - $radius, $bg);
-            imagefilledellipse($img, $radius, $radius, $radius * 2, $radius * 2, $bg);
-            imagefilledellipse($img, $size - $radius, $radius, $radius * 2, $radius * 2, $bg);
-            imagefilledellipse($img, $radius, $size - $radius, $radius * 2, $radius * 2, $bg);
-            imagefilledellipse($img, $size - $radius, $size - $radius, $radius * 2, $radius * 2, $bg);
-
-            if ($sourceImage) {
-                $srcW = imagesx($sourceImage);
-                $srcH = imagesy($sourceImage);
-                $padding = (int) ($size * 0.15);
-                $innerSize = $size - ($padding * 2);
-                imagecopyresampled($img, $sourceImage, $padding, $padding, 0, 0, $innerSize, $innerSize, $srcW, $srcH);
-            } else {
-                $white = imagecolorallocate($img, 255, 255, 255);
-                $font = 5;
-                $fw = imagefontwidth($font);
-                $fh = imagefontheight($font);
-                $letterLen = strlen($letter);
-                $scale = max(1, (int)($size / 48));
-                $cx = (int) (($size - ($fw * $letterLen)) / 2);
-                $cy = (int) (($size - $fh) / 2);
-
-                for ($dx = -$scale; $dx <= $scale; $dx++) {
-                    for ($dy = -$scale; $dy <= $scale; $dy++) {
-                        imagestring($img, $font, $cx + $dx, $cy + $dy, $letter, $white);
-                    }
-                }
-            }
-
-            imagepng($img, $targetFile);
-            imagedestroy($img);
-        }
-
-        if ($sourceImage) {
-            imagedestroy($sourceImage);
-        }
+        app(AndroidIconGenerator::class)->generateResDirectoryIcons(
+            $resDir,
+            "{$storagePath}/public",
+            $appName,
+            $logs
+        );
     }
 }

@@ -70,9 +70,10 @@ class ProjectContextService
 
         $designMd = '';
         if (File::exists("{$storagePath}/DESIGN.md")) {
-            $designMd = mb_substr(File::get("{$storagePath}/DESIGN.md"), 0, 12000, 'UTF-8');
-        } elseif (!empty($project->custom_design_md)) {
-            $designMd = mb_substr($project->custom_design_md, 0, 12000, 'UTF-8');
+            $designMd = mb_substr(File::get("{$storagePath}/DESIGN.md"), 0, 35000, 'UTF-8');
+        } else {
+            $resolvedDesign = app(ProjectGeneratorService::class)->resolveDesignSpec($project);
+            $designMd = mb_substr($resolvedDesign, 0, 35000, 'UTF-8');
         }
 
         $descText = trim((string) ($project->description ?? ''));
@@ -173,6 +174,11 @@ MARKDOWN;
             }
         }
 
+        $hasThemeCss = File::exists("{$storagePath}/public/design-theme.css");
+        $themeCssNote = $hasThemeCss
+            ? "- Stylesheet Tema Desain Resmi: `public/design-theme.css` (WAJIB tetap dimuat via `<link rel=\"stylesheet\" href=\"design-theme.css\">` dan jangan dihapus/ditimpa kecuali pengguna meminta ubah tema).\n"
+            : '';
+
         $universalSkills = AiSkillsPrompt::universalUiAndEngineeringSkills();
 
         $systemPrompt = config('ai_agent.system_prompt') . "\n\n" .
@@ -184,6 +190,7 @@ MARKDOWN;
             "--------------------------------------------------------------------\n" .
             "STATUS RUANG KERJA AKTIF SAAT INI:\n" .
             "- Berkas Utama yang Sedang Berjalan: {$primaryFile}\n" .
+            $themeCssNote .
             "- Seluruh Aset Tersedia di Workspace (/public/uploads dan /public/images): {$assetsDoc}\n" .
             ($uploadedDoc ? "\n{$uploadedDoc}\n" : "") .
             "--------------------------------------------------------------------\n\n" .
@@ -196,7 +203,8 @@ MARKDOWN;
             "4. Jika pengguna minta generate gambar tanpa upload: panggil generate_image dengan prompt detail bahasa Inggris, lalu pasang hasilnya di kode pada seksi yang tepat (ekstensi .jpg / .png, BUKAN .svg).\n" .
             "5. Jika teknologi adalah NEXTJS atau HTML, JANGAN menulis tag PHP (<?php require_once ... ?>). Gunakan HTML5 + Tailwind CSS + Alpine.js modern.\n" .
             "6. JANGAN PERNAH menyuruh pengguna mengedit file sendiri! Seluruh perubahan WAJIB langsung diterapkan.\n" .
-            "7. Berikan balasan penjelasan yang MENDALAM, RINCI, DAN ORGANIK (BUKAN TEMPLATE KAKU): sebutkan apa saja yang diubah, berkas mana yang dimodifikasi, di bagian/seksi mana letak perubahannya, dan bagaimana hasilnya. DILARANG menggunakan emoji apapun.\n";
+            "7. KONSISTENSI DESIGN.MD: Pertahankan palet warna, variabel CSS (`design-theme.css`), tipografi, dan gaya estetika dari `DESIGN.md` proyek ini di seluruh halaman yang dibuat atau diubah, kecuali pengguna secara eksplisit meminta mengganti tema warna/desain.\n" .
+            "8. Berikan balasan penjelasan yang MENDALAM, RINCI, DAN ORGANIK (BUKAN TEMPLATE KAKU): sebutkan apa saja yang diubah, berkas mana yang dimodifikasi, di bagian/seksi mana letak perubahannya, dan bagaimana hasilnya. DILARANG menggunakan emoji apapun.\n";
 
         return $systemPrompt;
     }

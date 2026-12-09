@@ -236,12 +236,92 @@ class SubdomainProvisioner
             return true;
         }
 
-        $firstLabel = explode('.', $clean)[0] ?? '';
-        if ($firstLabel !== '' && in_array($firstLabel, self::RESERVED_SUBDOMAINS, true)) {
-            return true;
+        // Subdomain tercadang (www, app, admin, api, mail, cpanel, dll.) HANYA berlaku pada domain induk platform,
+        // BUKAN pada custom domain eksternal pengguna (mis. app.tokoanda.com atau www.tokoanda.com).
+        foreach ($this->getCandidateBaseDomains($clean) as $baseDomain) {
+            if (
+                $baseDomain !== ''
+                && !in_array($baseDomain, ['localhost', '127.0.0.1'], true)
+                && str_ends_with($clean, '.' . $baseDomain)
+            ) {
+                $sub = substr($clean, 0, -strlen('.' . $baseDomain));
+                if ($sub !== '' && !str_contains($sub, '.') && in_array($sub, self::RESERVED_SUBDOMAINS, true)) {
+                    return true;
+                }
+            }
         }
 
         return false;
+    }
+
+    /**
+     * Mendeteksi seluruh IP publik IPv4 yang valid milik server ini (untuk panduan DNS A Record & verifikasi DNS).
+     *
+     * @return array<int, string>
+     */
+    public function getServerPublicIps(?string $requestHost = null, ?Project $project = null): array
+    {
+        $cfg = $this->getConfig($requestHost);
+        $ips = [];
+
+        $addIfPublicIp = static function (?string $candidate) use (&$ips): void {
+            $ip = trim((string) $candidate);
+            if (
+                $ip !== ''
+                && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 | FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)
+                && !in_array($ip, $ips, true)
+            ) {
+                $ips[] = $ip;
+            }
+        };
+
+        // 1. Konfigurasi eksplisit SERVER_PUBLIC_IP di .env
+        $addIfPublicIp((string) config('ai_agent.server_public_ip', ''));
+
+        // 2. IP asli server web (pada cPanel Apache/LiteSpeed, SERVER_ADDR adalah IP shared hosting asli)
+        $addIfPublicIp((string) ($_SERVER['SERVER_ADDR'] ?? ''));
+
+        // 3. Host cPanel bila diisi IP publik atau hostname non-loopback
+        $cpanelHost = $cfg['cpanel_host'] ?? '';
+        if ($cpanelHost !== '' && !in_array($cpanelHost, ['localhost', '127.0.0.1'], true)) {
+            if (filter_var($cpanelHost, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+                $addIfPublicIp($cpanelHost);
+            } else {
+                $resolved = @gethostbyname($cpanelHost);
+                if ($resolved && $resolved !== $cpanelHost) {
+                    $addIfPublicIp($resolved);
+                }
+            }
+        }
+
+        // 4. Subdomain proyek aktif (umumnya DNS Only -> langsung ke IP origin server cPanel)
+        $rootDomain = $cfg['root_domain'] ?? '';
+        if ($project && !empty($project->subdomain) && $rootDomain !== '' && !in_array($rootDomain, ['localhost', '127.0.0.1'], true)) {
+            $subHost = "{$project->subdomain}.{$rootDomain}";
+            $resolvedSub = @gethostbyname($subHost);
+            if ($resolvedSub && $resolvedSub !== $subHost) {
+                $addIfPublicIp($resolvedSub);
+            }
+        }
+
+        // 5. Domain induk platform (misal app.sividev.com)
+        if ($rootDomain !== '' && !in_array($rootDomain, ['localhost', '127.0.0.1'], true)) {
+            $resolvedRoot = @gethostbyname($rootDomain);
+            if ($resolvedRoot && $resolvedRoot !== $rootDomain) {
+                $addIfPublicIp($resolvedRoot);
+            }
+        }
+
+        return $ips;
+    }
+
+    /**
+     * Mengembalikan 1 IP publik utama server untuk ditampilkan di panduan DNS A Record pada UI.
+     */
+    public function getServerPublicIp(?string $requestHost = null, ?Project $project = null): string
+    {
+        $ips = $this->getServerPublicIps($requestHost, $project);
+        return $ips[0] ?? '';
     }
 
     public function getProjectLiveUrl(Project $project, ?string $requestHost = null): string
@@ -528,6 +608,211 @@ class SubdomainProvisioner
         }
     }
 
+    /**
+     * Mendaftarkan domain kustom pengguna ke cPanel (Alias / Parked Domain atau Addon Domain)
+     * mengarah ke document root Laravel (public_html) dan memicu AutoSSL agar HTTPS aktif otomatis.
+     */
+    public function provisionCustomDomain(Project $project, ?string $domainOverride = null, bool $triggerAutoSsl = true): array
+    {
+        $cfg = $this->getConfig();
+        $customDomain = $this->normalizeDomain($domainOverride ?? $project->custom_domain);
+        if ($customDomain === '') {
+            return ['status' => 'skipped', 'message' => 'Domain kustom kosong.'];
+        }
+
+        if ($cfg['cpanel_host'] === '' || $cfg['cpanel_username'] === '' || $cfg['cpanel_api_token'] === '') {
+            return [
+                'status' => 'skipped',
+                'message' => 'Kredensial cPanel API belum diisi di Pengaturan Admin — domain kustom hanya disimpan di database.',
+            ];
+        }
+
+        $api2Endpoint = "https://{$cfg['cpanel_host']}:{$cfg['cpanel_port']}/json-api/cpanel";
+        $docRoot = trim((string) ($cfg['cpanel_document_root'] ?? 'public_html')) ?: 'public_html';
+        $headers = [
+            'Authorization' => "cpanel {$cfg['cpanel_username']}:{$cfg['cpanel_api_token']}",
+        ];
+        $httpOptions = [
+            'force_ip_resolve' => 'v4',
+            'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
+        ];
+
+        $isAlreadyExistsMsg = static function (string $msg): bool {
+            $lower = strtolower($msg);
+            return str_contains($lower, 'already exists')
+                || str_contains($lower, 'already parked')
+                || str_contains($lower, 'already configured')
+                || str_contains($lower, 'sudah ada')
+                || str_contains($lower, 'owned by') && str_contains($lower, 'you');
+        };
+
+        $isDnsNotReadyMsg = static function (string $msg): bool {
+            $lower = strtolower($msg);
+            return str_contains($lower, 'nameserver')
+                || str_contains($lower, 'does not resolve')
+                || str_contains($lower, 'points to an ip')
+                || str_contains($lower, 'cannot determine the nameserver')
+                || str_contains($lower, 'is not registered');
+        };
+
+        $lastError = '';
+
+        try {
+            // 1. Jika document root adalah public_html, prioritaskan Alias / Parked Domain (Park::park)
+            // karena langsung berbagi public_html Laravel tanpa perlu membuat subdomain perantara.
+            if ($docRoot === 'public_html') {
+                $parkResp = Http::withoutVerifying()
+                    ->withHeaders($headers)
+                    ->withOptions($httpOptions)
+                    ->timeout(25)
+                    ->get($api2Endpoint, [
+                        'cpanel_jsonapi_user' => $cfg['cpanel_username'],
+                        'cpanel_jsonapi_apiversion' => 2,
+                        'cpanel_jsonapi_module' => 'Park',
+                        'cpanel_jsonapi_func' => 'park',
+                        'domain' => $customDomain,
+                    ]);
+
+                $parkJson = $parkResp->json() ?? [];
+                $parkRow = $parkJson['cpanelresult']['data'][0] ?? [];
+                $parkOk = $parkResp->successful() && (int) ($parkRow['result'] ?? 0) === 1;
+                $parkErr = trim((string) ($parkJson['cpanelresult']['error'] ?? ($parkRow['reason'] ?? '')));
+
+                if ($parkOk || $isAlreadyExistsMsg($parkErr)) {
+                    if ($triggerAutoSsl) {
+                        $this->triggerAutoSsl($cfg);
+                    }
+                    return [
+                        'status' => 'success',
+                        'method' => 'park',
+                        'message' => "Domain kustom {$customDomain} terdaftar di cPanel (Alias -> {$docRoot}) dan AutoSSL telah dipicu.",
+                    ];
+                }
+
+                $lastError = $parkErr ?: "HTTP {$parkResp->status()} saat Park::park.";
+            }
+
+            // 2. Fallback: Addon Domain mengarah langsung ke cpanel_document_root (public_html / folder Laravel)
+            $safeSubAlias = substr(preg_replace('/[^a-z0-9]/', '', $customDomain) ?: ('cd' . $project->id), 0, 20) . 'p' . $project->id;
+            $addonResp = Http::withoutVerifying()
+                ->withHeaders($headers)
+                ->withOptions($httpOptions)
+                ->timeout(25)
+                ->get($api2Endpoint, [
+                    'cpanel_jsonapi_user' => $cfg['cpanel_username'],
+                    'cpanel_jsonapi_apiversion' => 2,
+                    'cpanel_jsonapi_module' => 'AddonDomain',
+                    'cpanel_jsonapi_func' => 'addaddondomain',
+                    'newdomain' => $customDomain,
+                    'subdomain' => $safeSubAlias,
+                    'dir' => $docRoot,
+                ]);
+
+            $addonJson = $addonResp->json() ?? [];
+            $addonRow = $addonJson['cpanelresult']['data'][0] ?? [];
+            $addonOk = $addonResp->successful() && (int) ($addonRow['result'] ?? 0) === 1;
+            $addonErr = trim((string) ($addonJson['cpanelresult']['error'] ?? ($addonRow['reason'] ?? '')));
+
+            if ($addonOk || $isAlreadyExistsMsg($addonErr)) {
+                if ($triggerAutoSsl) {
+                    $this->triggerAutoSsl($cfg);
+                }
+                return [
+                    'status' => 'success',
+                    'method' => 'addon',
+                    'message' => "Domain kustom {$customDomain} terdaftar di cPanel (Addon -> {$docRoot}) dan AutoSSL telah dipicu.",
+                ];
+            }
+
+            $combinedErr = $addonErr ?: $lastError ?: "HTTP {$addonResp->status()} saat mendaftarkan domain kustom di cPanel.";
+
+            Log::warning('cPanel provisionCustomDomain gagal', [
+                'project_id' => $project->id,
+                'custom_domain' => $customDomain,
+                'park_error' => $lastError,
+                'addon_error' => $addonErr,
+            ]);
+
+            return [
+                'status' => $isDnsNotReadyMsg($combinedErr) ? 'dns_pending' : 'error',
+                'message' => $combinedErr,
+            ];
+        } catch (\Throwable $e) {
+            Log::warning('cPanel provisionCustomDomain exception', [
+                'project_id' => $project->id,
+                'custom_domain' => $customDomain,
+                'error' => $e->getMessage(),
+            ]);
+            return [
+                'status' => 'error',
+                'message' => $e->getMessage(),
+            ];
+        }
+    }
+
+    /**
+     * Menghapus domain kustom dari cPanel (Alias/Park atau Addon Domain) saat dilepas dari proyek.
+     */
+    public function deleteCustomDomain(?string $customDomain): array
+    {
+        $cfg = $this->getConfig();
+        $cleanDomain = $this->normalizeDomain($customDomain);
+        if ($cleanDomain === '' || $cfg['cpanel_host'] === '' || $cfg['cpanel_username'] === '' || $cfg['cpanel_api_token'] === '') {
+            return ['status' => 'skipped', 'message' => 'Tidak ada domain kustom atau kredensial cPanel belum aktif.'];
+        }
+
+        $api2Endpoint = "https://{$cfg['cpanel_host']}:{$cfg['cpanel_port']}/json-api/cpanel";
+        $headers = [
+            'Authorization' => "cpanel {$cfg['cpanel_username']}:{$cfg['cpanel_api_token']}",
+        ];
+        $httpOptions = [
+            'force_ip_resolve' => 'v4',
+            'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
+        ];
+
+        try {
+            $unparkResp = Http::withoutVerifying()
+                ->withHeaders($headers)
+                ->withOptions($httpOptions)
+                ->timeout(15)
+                ->get($api2Endpoint, [
+                    'cpanel_jsonapi_user' => $cfg['cpanel_username'],
+                    'cpanel_jsonapi_apiversion' => 2,
+                    'cpanel_jsonapi_module' => 'Park',
+                    'cpanel_jsonapi_func' => 'unpark',
+                    'domain' => $cleanDomain,
+                ]);
+
+            $unparkJson = $unparkResp->json() ?? [];
+            $unparkRow = $unparkJson['cpanelresult']['data'][0] ?? [];
+            if ($unparkResp->successful() && (int) ($unparkRow['result'] ?? 0) === 1) {
+                return ['status' => 'success', 'message' => "Domain kustom {$cleanDomain} dihapus dari cPanel."];
+            }
+
+            $delAddonResp = Http::withoutVerifying()
+                ->withHeaders($headers)
+                ->withOptions($httpOptions)
+                ->timeout(15)
+                ->get($api2Endpoint, [
+                    'cpanel_jsonapi_user' => $cfg['cpanel_username'],
+                    'cpanel_jsonapi_apiversion' => 2,
+                    'cpanel_jsonapi_module' => 'AddonDomain',
+                    'cpanel_jsonapi_func' => 'deladdondomain',
+                    'domain' => $cleanDomain,
+                ]);
+            $delJson = $delAddonResp->json() ?? [];
+            $delRow = $delJson['cpanelresult']['data'][0] ?? [];
+            $ok = $delAddonResp->successful() && (int) ($delRow['result'] ?? 0) === 1;
+
+            return [
+                'status' => $ok ? 'success' : 'error',
+                'message' => $ok ? "Domain kustom {$cleanDomain} dihapus dari cPanel." : (string) ($delJson['cpanelresult']['error'] ?? 'Gagal menghapus domain kustom di cPanel.'),
+            ];
+        } catch (\Throwable $e) {
+            return ['status' => 'error', 'message' => $e->getMessage()];
+        }
+    }
+
     public function syncAllProjectsToCpanel(): array
     {
         $cfg = $this->getConfig();
@@ -548,6 +833,16 @@ class SubdomainProvisioner
                 'status' => $res['status'] ?? 'error',
                 'message' => $res['message'] ?? '',
             ];
+
+            // Sinkronkan juga custom domain yang sudah terpasang pada proyek
+            if (!empty($project->custom_domain)) {
+                $cdRes = $this->provisionCustomDomain($project, $project->custom_domain, false);
+                $details[] = [
+                    'subdomain' => $project->custom_domain . ' (custom)',
+                    'status' => $cdRes['status'] ?? 'error',
+                    'message' => $cdRes['message'] ?? '',
+                ];
+            }
         }
 
         if ($synced > 0 && $cfg['mode'] === 'subdomain_cpanel') {

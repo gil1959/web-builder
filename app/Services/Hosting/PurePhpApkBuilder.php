@@ -102,9 +102,9 @@ class PurePhpApkBuilder
             }
         }
 
-        // 4. Generate custom launcher icons via GD jika tersedia
+        // 4. Generate custom launcher icons otomatis dari logo asli website (<img>, favicon, SVG header, atau monogram HD)
         if (extension_loaded('gd')) {
-            $iconEntries = $this->generatePngLauncherIcons($workspacePublicDir, $appName);
+            $iconEntries = app(AndroidIconGenerator::class)->generateApkIconEntries($workspacePublicDir, $appName, $logs);
             foreach ($iconEntries as $iconPath => $pngBytes) {
                 $entries[$iconPath] = $pngBytes;
             }
@@ -346,102 +346,6 @@ class PurePhpApkBuilder
             $out .= chr(ord($utf8[$i])) . "\x00";
         }
         return $out;
-    }
-
-    private function generatePngLauncherIcons(string $workspacePublicDir, string $appName): array
-    {
-        $densities = [
-            'res/mipmap-mdpi-v4/ic_launcher.png' => 48,
-            'res/mipmap-mdpi-v4/ic_launcher_round.png' => 48,
-            'res/mipmap-hdpi-v4/ic_launcher.png' => 72,
-            'res/mipmap-hdpi-v4/ic_launcher_round.png' => 72,
-            'res/mipmap-xhdpi-v4/ic_launcher.png' => 96,
-            'res/mipmap-xhdpi-v4/ic_launcher_round.png' => 96,
-            'res/mipmap-xxhdpi-v4/ic_launcher.png' => 144,
-            'res/mipmap-xxhdpi-v4/ic_launcher_round.png' => 144,
-            'res/mipmap-xxxhdpi-v4/ic_launcher.png' => 192,
-            'res/mipmap-xxxhdpi-v4/ic_launcher_round.png' => 192,
-        ];
-
-        $logoCandidates = [
-            $workspacePublicDir . '/images/logo.png',
-            $workspacePublicDir . '/uploads/logo.png',
-            $workspacePublicDir . '/favicon.png',
-        ];
-        if (is_dir($workspacePublicDir . '/uploads')) {
-            foreach (File::files($workspacePublicDir . '/uploads') as $f) {
-                if (in_array(strtolower($f->getExtension()), ['png', 'jpg', 'jpeg'], true)) {
-                    $logoCandidates[] = $f->getPathname();
-                }
-            }
-        }
-        if (is_dir($workspacePublicDir . '/images')) {
-            foreach (File::files($workspacePublicDir . '/images') as $f) {
-                if (in_array(strtolower($f->getExtension()), ['png', 'jpg', 'jpeg'], true)) {
-                    $logoCandidates[] = $f->getPathname();
-                }
-            }
-        }
-
-        $sourceImg = null;
-        foreach ($logoCandidates as $cand) {
-            if (file_exists($cand)) {
-                $raw = @file_get_contents($cand);
-                if ($raw) {
-                    $src = @imagecreatefromstring($raw);
-                    if ($src !== false) {
-                        $sourceImg = $src;
-                        break;
-                    }
-                }
-            }
-        }
-
-        $icons = [];
-        foreach ($densities as $entryName => $size) {
-            $dst = imagecreatetruecolor($size, $size);
-            imagesavealpha($dst, true);
-            $trans = imagecolorallocatealpha($dst, 0, 0, 0, 127);
-            imagefill($dst, 0, 0, $trans);
-
-            if ($sourceImg) {
-                $bg = imagecolorallocate($dst, 255, 255, 255);
-                imagefilledrectangle($dst, 0, 0, $size, $size, $bg);
-                $pad = (int) round($size * 0.12);
-                imagecopyresampled(
-                    $dst,
-                    $sourceImg,
-                    $pad,
-                    $pad,
-                    0,
-                    0,
-                    $size - ($pad * 2),
-                    $size - ($pad * 2),
-                    imagesx($sourceImg),
-                    imagesy($sourceImg)
-                );
-            } else {
-                $bg = imagecolorallocate($dst, 0, 143, 255);
-                imagefilledrectangle($dst, 0, 0, $size, $size, $bg);
-                $white = imagecolorallocate($dst, 255, 255, 255);
-                $initial = strtoupper(substr(preg_replace('/[^a-zA-Z0-9]/', '', $appName) ?: 'V', 0, 1));
-                $font = 5;
-                $tw = imagefontwidth($font) * strlen($initial);
-                $th = imagefontheight($font);
-                imagestring($dst, $font, (int) (($size - $tw) / 2), (int) (($size - $th) / 2), $initial, $white);
-            }
-
-            ob_start();
-            imagepng($dst);
-            $icons[$entryName] = (string) ob_get_clean();
-            imagedestroy($dst);
-        }
-
-        if ($sourceImg) {
-            imagedestroy($sourceImg);
-        }
-
-        return $icons;
     }
 
     private function getOrCreateSigningCredentials(): array

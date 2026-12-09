@@ -33,11 +33,22 @@ class ProjectGeneratorService
         File::ensureDirectoryExists($storageDir);
         app(WorkspacePhpRunner::class)->ensureWorkspaceEnvironment($project);
 
+        $designHelper = app(DesignSystemHelper::class);
         $designSpec = $this->resolveDesignSpec($project);
         $stack = $project->tech_stack ?: 'laravel';
 
         // Tulis spesifikasi DESIGN.md & PRD.md langsung ke akar ruang kerja proyek
         File::put("{$storageDir}/DESIGN.md", $designSpec);
+
+        // Kompilasi otomatis CSS variables, Tailwind v4 @theme, design tokens & Google Fonts ke public/design-theme.css
+        $themeCss = $designHelper->buildDesignThemeCss($project, $designSpec);
+        $hasThemeCssFile = $themeCss !== '';
+        if ($hasThemeCssFile) {
+            File::ensureDirectoryExists("{$storageDir}/public");
+            File::put("{$storageDir}/public/design-theme.css", $themeCss);
+        }
+        $designSignature = $designHelper->extractDesignSignature($project, $designSpec);
+
         $fullDescription = trim((string) ($project->description ?: 'Aplikasi web interaktif modern.'));
         $fullRequirements = trim((string) ($project->requirements ?: ''));
         $prdMarkdown = "# DOKUMEN KEBUTUHAN PRODUK (PRD) — {$project->name}\n\n"
@@ -49,13 +60,20 @@ class ProjectGeneratorService
         // Inisialisasi memori konteks permanen proyek (PROJECT_CONTEXT.md)
         app(ProjectContextService::class)->getOrInitializeContext($project);
 
-        $systemPrompt = $this->buildSystemPrompt($project, $stack, $designSpec);
-        $userPrompt = $this->buildUserPrompt($project, $stack, $designSpec);
+        $systemPrompt = $this->buildSystemPrompt($project, $stack, $designSpec, $hasThemeCssFile);
+        $userPrompt = $this->buildUserPrompt($project, $stack, $designSpec, $hasThemeCssFile);
+
+        $initialGeneratedFiles = ['DESIGN.md', 'PRD.md', 'includes/db.php', 'PROJECT_CONTEXT.md'];
+        if ($hasThemeCssFile) {
+            $initialGeneratedFiles[] = 'public/design-theme.css';
+        }
 
         $state = [
             'stack' => $stack,
             'system_prompt' => $systemPrompt,
             'initial_user_prompt' => $userPrompt,
+            'design_signature' => $designSignature,
+            'has_design_theme_css' => $hasThemeCssFile,
             'conv_history' => [
                 ['role' => 'user', 'content' => $userPrompt],
             ],
@@ -68,7 +86,7 @@ class ProjectGeneratorService
             'current_model_used' => '',
             'provider_used' => '',
             'last_provider_used' => '',
-            'generated_files' => ['DESIGN.md', 'PRD.md', 'includes/db.php', 'PROJECT_CONTEXT.md'],
+            'generated_files' => $initialGeneratedFiles,
             'code_files_written' => [],
             'executed_tool_calls' => [],
             'tokens_deducted' => 0,
@@ -124,9 +142,13 @@ class ProjectGeneratorService
                     $onHeartbeat
                 );
             } else {
-                $currentResponse = (empty($excludedModels) && $onHeartbeat === null)
+                $designAttachments = ($round === 0)
+                    ? app(DesignSystemHelper::class)->resolveDesignVisionAttachments($project)
+                    : [];
+
+                $currentResponse = (empty($designAttachments) && empty($excludedModels) && $onHeartbeat === null)
                     ? $this->aiRouter->chatWithFailover($convHistory, $tools, $systemPrompt)
-                    : $this->aiRouter->chatWithFailover($convHistory, $tools, $systemPrompt, [], $excludedModels, $onHeartbeat);
+                    : $this->aiRouter->chatWithFailover($convHistory, $tools, $systemPrompt, $designAttachments, $excludedModels, $onHeartbeat);
             }
         } catch (\Throwable $callErr) {
             // Jika putaran awal (round === 0) langsung lempar exception dari chatWithFailover,
@@ -289,9 +311,16 @@ class ProjectGeneratorService
         // Simpan catatan progres ke conv_history agar putaran berikutnya selalu ingat berkas yang sudah dibuat
         $allWrittenSoFar = array_values(array_unique((array) ($state['code_files_written'] ?? [])));
 
-        // 3. Evaluasi kualitas full-stack & kelengkapan PRD
+        // 3. Evaluasi kualitas full-stack, kelengkapan PRD, & kepatuhan desain (template admin / custom DESIGN.md)
         if ($this->hasUsableFrontend($storageDir, $stack)) {
-            $quality = $this->evaluateWorkspaceQuality($project, $storageDir, $stack);
+            $quality = $this->evaluateWorkspaceQuality(
+                $project,
+                $storageDir,
+                $stack,
+                (array) ($state['design_signature'] ?? []),
+                (bool) ($state['has_design_theme_css'] ?? false),
+                $round
+            );
             if ($quality['ok'] ?? false) {
                 return $this->finalizeProject($project, $state);
             }
@@ -565,8 +594,14 @@ class ProjectGeneratorService
         return false;
     }
 
-    private function evaluateWorkspaceQuality(Project $project, string $storageDir, string $stack): array
-    {
+    private function evaluateWorkspaceQuality(
+        Project $project,
+        string $storageDir,
+        string $stack,
+        array $designSignature = [],
+        bool $hasThemeCssFile = false,
+        int $round = 1
+    ): array {
         $runner = app(WorkspacePhpRunner::class);
         $isPhpStack = in_array($stack, ['laravel', 'php'], true);
         $hasPhp = File::exists("{$storageDir}/public/index.php");
@@ -619,6 +654,19 @@ class ProjectGeneratorService
         if (!empty($inspection['missing_linked_pages'])) {
             $missingList = implode(', ', $inspection['missing_linked_pages']);
             $issues[] = "Navbar atau halaman menautkan berkas lokal yang belum dibuat: {$missingList}. WAJIB buat berkas-berkas tersebut menggunakan `write_file` agar seluruh link menu berjalan tanpa 404!";
+        }
+
+        // Validasi kepatuhan template desain pilihan admin atau custom DESIGN.md (pada putaran awal s/d 5)
+        if (!empty($designSignature) && $round <= 5) {
+            $combinedHtml = $body . "\n" . (string) ($inspection['rendered_html'] ?? '');
+            $designIssues = app(DesignSystemHelper::class)->evaluateDesignCompliance(
+                $combinedHtml,
+                $designSignature,
+                $hasThemeCssFile
+            );
+            foreach ($designIssues as $dIssue) {
+                $issues[] = $dIssue;
+            }
         }
 
         if ($isPhpStack) {
@@ -692,6 +740,7 @@ class ProjectGeneratorService
 
     public function resolveDesignSpec(Project $project): string
     {
+        $project->loadMissing('designTemplate');
         $skills = AiSkillsPrompt::universalUiAndEngineeringSkills();
 
         if ($project->custom_design_md && trim($project->custom_design_md) !== '') {
@@ -723,15 +772,27 @@ class ProjectGeneratorService
         return "# Panduan Desain: Clean Modern Aesthetic\n- Palet Warna: Honk Blue (#008fff), Slate, Putih Bersih\n- Tipografi: Plus Jakarta Sans, sudut membulat 16px, drop shadow halus.\n\n" . $skills;
     }
 
-    protected function buildSystemPrompt(Project $project, string $stack, string $designSpec): string
+    protected function buildSystemPrompt(Project $project, string $stack, string $designSpec, bool $hasThemeCssFile = false): string
     {
         $universalSkills = AiSkillsPrompt::universalUiAndEngineeringSkills();
+        $designDirective = app(DesignSystemHelper::class)->buildDesignDirectiveBlock($project, $designSpec, $hasThemeCssFile);
+        $designDirectiveSection = $designDirective !== '' ? "\n{$designDirective}\n" : '';
+
+        // Sertakan ISI LENGKAP DESIGN.md (template admin maupun custom DESIGN.md) langsung di System Prompt
+        // agar selalu menjadi acuan otoritas tertinggi di SETIAP putaran generasi (tidak tenggelam di bawah PRD panjang)
+        $cleanDesignSpec = trim(str_replace($universalSkills, '', $designSpec));
+        $fullDesignSystemSection = $cleanDesignSpec !== ''
+            ? "\n======================================================================\n"
+              . "DOKUMEN DESIGN.MD LENGKAP (TEMPLATE ADMIN / CUSTOM USER — WAJIB DIIKUTI 100%):\n"
+              . "======================================================================\n"
+              . mb_substr($cleanDesignSpec, 0, 35000, 'UTF-8') . "\n"
+            : '';
 
         return <<<PROMPT
 Anda adalah Principal Full-Stack Software Engineer & UI/UX Architect AI di platform VibeCoder. Tugas utama Anda adalah merekayasa SELURUH lapisan aplikasi web (Frontend + Backend API + Basis Data SQLite + Halaman Pendukung PRD) secara LENGKAP, RESPONSIF, dan BERFUNGSI SEPENUHNYA menggunakan pemanggilan tool `write_file`.
 
 STACK PILIHAN PENGGUNA: {$stack} (Pilihan: laravel, nextjs, vitejs)
-
+{$designDirectiveSection}
 ATURAN ARSITEKTUR & IMPLEMENTASI WAJIB:
 1. WAJIB FULL-STACK LENGKAP: Jangan berhenti hanya dengan menulis 1 berkas! Pada generasi awal, Anda WAJIB menulis seluruh berkas inti:
    - `includes/db.php` (Koneksi PDO SQLite ke `__DIR__ . '/../database/database.sqlite'` + skema lengkap `CREATE TABLE IF NOT EXISTS` dan seeder data awal realistis sesuai topik PRD)
@@ -740,24 +801,40 @@ ATURAN ARSITEKTUR & IMPLEMENTASI WAJIB:
    - Halaman tambahan jika disebut di PRD/navbar (misal `public/admin.php` bila PRD menyebut Panel Admin / Login Admin / Kelola Data)
    - Untuk `nextjs` / `vitejs`, sertakan juga `app/page.tsx` atau `src/App.jsx` dan `package.json`.
 2. IMPLEMENTASI 100% DESKRIPSI & PRD: Baca setiap poin, seksi, halaman, dan fitur di Deskripsi maupun Dokumen PRD pengguna lalu wujudkan semuanya secara nyata di dalam `<main>` (dilarang keras hanya menulis navbar dan footer!).
-3. KEPATUHAN DESIGN.MD KETAT: Ikuti palet warna, tipografi, border, radius, tombol, serta mode terang/gelap pada Design.md tanpa mengorbankan keterbacaan atau responsivitas.
+3. KEPATUHAN DESIGN.MD & TEMPLATE DESAIN KETAT (PRIORITAS TERTINGGI):
+   - Anda WAJIB membaca dan mematuhi SELURUH isi dokumen `DESIGN.md` di bawah ini (filosofi visual, palet warna hex, variabel CSS `var(--...)`, konfigurasi Tailwind v4 / design tokens, tipografi, skala heading, radius, border, elevasi/shadow, tata letak komponen, serta mode terang/gelap).
+   - Jika `public/design-theme.css` telah disiapkan di workspace, WAJIB tautkan `<link rel="stylesheet" href="design-theme.css">` di dalam `<head>` pada seluruh halaman HTML/PHP dan JANGAN menimpa/menghapus `public/design-theme.css`.
+   - DILARANG keras menghasilkan UI biru/slate generik standar yang menyimpang dari `DESIGN.md` pilihan pengguna.
 4. KEAMANAN RUNTIME PHP 8.3 & SQLITE WAJIB:
    - DILARANG melakukan `require`/`require_once` ke berkas lokal yang belum Anda tulis dengan `write_file` (hanya `../includes/db.php` yang selalu tersedia).
    - SELALU gunakan `require_once` (jangan `require`) saat memuat `../includes/db.php`, dan bungkus setiap fungsi pembantu di `includes/db.php` dengan `if (!function_exists('...')) { ... }` agar tidak pernah terjadi error `Cannot redeclare`.
    - Semua query SQLite wajib diawali `CREATE TABLE IF NOT EXISTS` dan dibungkus blok `try { ... } catch (\Throwable \$e) {}` agar tidak pernah memicu PDOException saat pertama kali dibuka.
    - Gunakan `if (session_status() === PHP_SESSION_NONE && !headers_sent()) { @session_start(); }`, jangan pernah memanggil `exit`/`die` di level atas `public/index.php`, dan selalu pakai null-coalescing (`?? ''`) untuk array/superglobal.
 5. Gunakan Bahasa Indonesia yang bersih, profesional, dan DILARANG keras menggunakan emoji Unicode apa pun (gunakan inline SVG icon di semua tempat).
-
+{$fullDesignSystemSection}
 {$universalSkills}
 PROMPT;
     }
 
-    protected function buildUserPrompt(Project $project, string $stack, string $designSpec): string
+    protected function buildUserPrompt(Project $project, string $stack, string $designSpec, bool $hasThemeCssFile = false): string
     {
         $desc = trim((string) ($project->description ?: 'Aplikasi web interaktif modern.'));
         $reqs = trim((string) ($project->requirements ?: ''));
         $effectivePrd = $reqs !== '' ? mb_substr($reqs, 0, 65000, 'UTF-8') : 'Gunakan deskripsi utama untuk merancang seluruh seksi, fitur CRUD/interaktif, dan basis data aplikasi.';
         $primaryUiFile = in_array($stack, ['laravel', 'php'], true) ? 'public/index.php' : 'public/index.html';
+
+        $designHelper = app(DesignSystemHelper::class);
+        $designDirective = $designHelper->buildDesignDirectiveBlock($project, $designSpec, $hasThemeCssFile);
+        $topDesignBlock = $designDirective !== '' ? "\n{$designDirective}\n" : '';
+
+        $hasVisionRef = !empty($designHelper->resolveDesignVisionAttachments($project));
+        $visionNote = $hasVisionRef
+            ? "\nLAMPIRAN GAMBAR REFERENSI DESAIN: Screenshot/visual acuan desain telah dilampirkan pada permintaan ini. Tiru komposisi warna, kontras latar, tipografi, gaya kartu, radius, dan nuansa visualnya secara akurat.\n"
+            : '';
+
+        $themeCssStepNote = $hasThemeCssFile
+            ? ' WAJIB memuat `<link rel="stylesheet" href="design-theme.css">` di dalam `<head>` serta menerapkan variabel CSS & palet warna/font resmi dari `DESIGN.md`.'
+            : '';
 
         $analysis = app(DocumentTextExtractor::class)->analyzePrdRequirements($desc, $reqs);
         $checklistText = '';
@@ -781,23 +858,23 @@ PROMPT;
         };
 
         return <<<PROMPT
-Bangun aplikasi web FULL-STACK lengkap berkualitas produksi berdasarkan seluruh deskripsi dan PRD pengguna di bawah ini:
+Bangun aplikasi web FULL-STACK lengkap berkualitas produksi berdasarkan seluruh deskripsi, PRD, dan DESAIN PILIHAN PENGGUNA di bawah ini:
 - Nama Aplikasi: {$project->name}
 - Pilihan Stack: {$stack}
-
+{$topDesignBlock}{$visionNote}
 DESKRIPSI LENGKAP PENGGUNA (WAJIB DIPATUHI):
 {$desc}
 
 DOKUMEN PRD & SPESIFIKASI LENGKAP PENGGUNA (WAJIB DIWUJUDKAN 100%, JANGAN DILEWATI):
 {$effectivePrd}
 {$checklistText}
-REFERENSI DESAIN (DESIGN.MD + UNIVERSAL AI SKILLS):
-{$designSpec}
+REFERENSI DESAIN LENGKAP:
+Seluruh dokumen `DESIGN.md` lengkap (beserta CSS Variables, Tailwind v4, Design Tokens, gaya komponen, dan aturan visualnya) sudah dilampirkan di System Prompt dan tersimpan di berkas `DESIGN.md` pada workspace. WAJIB ikuti 100% palet warna, tipografi, gaya kartu/tombol, border, radius, dan nuansa visual dari `DESIGN.md` tersebut!
 
 URUTAN EKSEKUSI TOOL WAJIB (PANGGIL `write_file` UNTUK SEMUA LAPISAN):
 1. `includes/db.php` — Inisialisasi koneksi SQLite PDO + skema lengkap `CREATE TABLE IF NOT EXISTS` dan seeder data awal realistis sesuai {$project->name} & PRD.
 2. `public/api.php` — Backend JSON API lengkap (GET list/detail, POST tambah/booking/order/kontak/auth, PUT/DELETE bila perlu) memakai PDO prepared statements.
-3. `{$primaryUiFile}` — Halaman antarmuka lengkap responsif (Navbar responsif + drawer mobile, Hero penuh, seluruh seksi & fitur interaktif dari PRD di dalam `<main>`, formulir/filter terhubung ke backend/SQLite, testimoni/FAQ, CTA & Footer dengan `pb-24` jika ada tombol melayang). WAJIB pakai inline `<svg>` icon dan ZERO emoji Unicode!
+3. `{$primaryUiFile}` — Halaman antarmuka lengkap responsif (Navbar responsif + drawer mobile, Hero penuh, seluruh seksi & fitur interaktif dari PRD di dalam `<main>`, formulir/filter terhubung ke backend/SQLite, testimoni/FAQ, CTA & Footer dengan `pb-24` jika ada tombol melayang).{$themeCssStepNote} WAJIB pakai inline `<svg>` icon dan ZERO emoji Unicode!
 {$adminInstruction}{$stackExtraInstruction}
 CATATAN TEKNIS PENTING: Tulis maksimal 1–2 berkas per putaran tool `write_file` (misalnya tulis `includes/db.php` & `public/api.php` dahulu, lalu `public/index.php` di putaran berikutnya) agar argumen JSON tidak pernah terpotong oleh batas token output.
 

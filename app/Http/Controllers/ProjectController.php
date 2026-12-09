@@ -171,12 +171,17 @@ class ProjectController extends Controller
         }
 
         // Penanganan berkas Design.md kustom pengguna jika diunggah dalam bentuk file
-        $customDesignMd = $validated['custom_design_md'] ?? null;
+        $customDesignMd = isset($validated['custom_design_md']) && trim((string) $validated['custom_design_md']) !== ''
+            ? trim((string) $validated['custom_design_md'])
+            : null;
         if ($request->hasFile('custom_design_md_file')) {
             $mdFile = $request->file('custom_design_md_file');
             $ext = strtolower($mdFile->getClientOriginalExtension());
             if (in_array($ext, ['md', 'txt', 'markdown'])) {
-                $customDesignMd = File::get($mdFile->getRealPath());
+                $uploadedMd = trim((string) File::get($mdFile->getRealPath()));
+                if ($uploadedMd !== '') {
+                    $customDesignMd = $uploadedMd;
+                }
             }
         }
 
@@ -187,9 +192,18 @@ class ProjectController extends Controller
             $fileName = 'custom_design_' . time() . '_' . uniqid() . '.' . $file->getClientOriginalExtension();
             $dest = public_path('uploads/custom-designs');
             File::ensureDirectoryExists($dest);
-            $file->move($dest, $fileName);
+            try {
+                $file->move($dest, $fileName);
+            } catch (\Throwable $moveEx) {
+                File::put("{$dest}/{$fileName}", (string) File::get($file->getRealPath()));
+            }
             $customScreenshotPath = '/uploads/custom-designs/' . $fileName;
         }
+
+        // Jika pengguna menyertakan DESIGN.md kustom, pastikan template admin tidak menimpa pilihan kustom
+        $resolvedTemplateId = $customDesignMd !== null
+            ? null
+            : ($validated['design_template_id'] ?? null);
 
         $project = Project::create([
             'user_id' => $user->id,
@@ -199,7 +213,7 @@ class ProjectController extends Controller
             'requirements' => $requirements ?: null,
             'prd_file_path' => $prdFilePath,
             'tech_stack' => $validated['tech_stack'],
-            'design_template_id' => $validated['design_template_id'] ?? null,
+            'design_template_id' => $resolvedTemplateId,
             'custom_design_md' => $customDesignMd,
             'custom_design_screenshot_path' => $customScreenshotPath,
             'storage_path' => $storagePath,
@@ -450,7 +464,11 @@ class ProjectController extends Controller
         $name = $project->name;
 
         try {
-            app(\App\Services\Hosting\SubdomainProvisioner::class)->deleteSubdomain($project);
+            $subProvisioner = app(\App\Services\Hosting\SubdomainProvisioner::class);
+            $subProvisioner->deleteSubdomain($project);
+            if (!empty($project->custom_domain)) {
+                $subProvisioner->deleteCustomDomain($project->custom_domain);
+            }
         } catch (\Throwable $subErr) {
             \Illuminate\Support\Facades\Log::warning('Penghapusan subdomain cPanel gagal (non-blocking).', [
                 'project_id' => $project->id,

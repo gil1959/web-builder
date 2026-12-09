@@ -29,10 +29,12 @@ import {
     Monitor,
     Tablet,
     AlertTriangle,
+    AlertCircle,
     Paperclip,
     Image as ImageIcon,
     X,
     Clock,
+    Trash2,
 } from 'lucide-react';
 
 export default function Builder({
@@ -40,6 +42,7 @@ export default function Builder({
     messages: initialMessages = [],
     initialFiles = [],
     baseDomain = '',
+    serverIp = '',
     previewUrl: initialPreviewUrl = '',
     liveUrl: initialLiveUrl = '',
     displayDomain: initialDisplayDomain = '',
@@ -111,10 +114,14 @@ export default function Builder({
 
     // Dynamic Preview URL dan Display Domain (Aman HTTPS di cPanel via /live/{subdomain})
     const previewUrl = initialPreviewUrl || `/workspaces/${project.subdomain}`;
-    const fullLiveUrl = initialLiveUrl || (wildcardEnabled && baseDomain ? `https://${project.subdomain}.${baseDomain}` : `/live/${project.subdomain}`);
-    const displayDomain = initialDisplayDomain || (wildcardEnabled && baseDomain
-        ? `${project.subdomain}.${baseDomain}`
-        : `${baseDomain ? baseDomain + '/' : ''}live/${project.subdomain}`);
+    const [fullLiveUrl, setFullLiveUrl] = useState(
+        initialLiveUrl || (wildcardEnabled && baseDomain ? `https://${project.subdomain}.${baseDomain}` : `/live/${project.subdomain}`)
+    );
+    const [displayDomain, setDisplayDomain] = useState(
+        initialDisplayDomain || (wildcardEnabled && baseDomain
+            ? `${project.subdomain}.${baseDomain}`
+            : `${baseDomain ? baseDomain + '/' : ''}live/${project.subdomain}`)
+    );
 
     // Pop-up pemberitahuan aktivasi subdomain & SSL (1-3 menit) saat proyek baru pertama kali dibuka
     useEffect(() => {
@@ -259,7 +266,10 @@ export default function Builder({
     // Modal Domain Kustom States
     const [isDomainModalOpen, setIsDomainModalOpen] = useState(false);
     const [customDomainInput, setCustomDomainInput] = useState(project.custom_domain || '');
+    const [savedCustomDomain, setSavedCustomDomain] = useState(project.custom_domain || '');
+    const [isCustomDomainVerified, setIsCustomDomainVerified] = useState(Boolean(project.custom_domain_verified));
     const [domainSaving, setDomainSaving] = useState(false);
+    const [isRemovingDomain, setIsRemovingDomain] = useState(false);
     const [domainMessage, setDomainMessage] = useState(null);
     const [isVerifyingDns, setIsVerifyingDns] = useState(false);
     const [dnsVerificationResult, setDnsVerificationResult] = useState(null);
@@ -275,6 +285,7 @@ export default function Builder({
     const handleVerifyDns = async () => {
         setIsVerifyingDns(true);
         setDnsVerificationResult(null);
+        setDomainMessage(null);
         try {
             const res = await axios.post(`/projects/${project.id}/verify-custom-domain`, {}, {
                 headers: {
@@ -284,6 +295,15 @@ export default function Builder({
                 withCredentials: true,
             });
             setDnsVerificationResult(res.data);
+            if (typeof res.data?.custom_domain_verified === 'boolean') {
+                setIsCustomDomainVerified(res.data.custom_domain_verified);
+            }
+            if (res.data?.live_url) {
+                setFullLiveUrl(res.data.live_url);
+            }
+            if (res.data?.display_domain) {
+                setDisplayDomain(res.data.display_domain);
+            }
             if (res.data?.status === 'success') {
                 setDomainMessage({ type: 'success', text: res.data.message });
             } else {
@@ -297,6 +317,41 @@ export default function Builder({
             });
         } finally {
             setIsVerifyingDns(false);
+        }
+    };
+
+    const handleRemoveCustomDomain = async () => {
+        setIsRemovingDomain(true);
+        setDomainMessage(null);
+        setDnsVerificationResult(null);
+        try {
+            const res = await axios.delete(`/projects/${project.id}/custom-domain`, {
+                headers: {
+                    'X-CSRF-TOKEN': getCsrfToken(),
+                    'X-Requested-With': 'XMLHttpRequest',
+                },
+                withCredentials: true,
+            });
+            setSavedCustomDomain('');
+            setCustomDomainInput('');
+            setIsCustomDomainVerified(false);
+            if (res.data?.live_url) {
+                setFullLiveUrl(res.data.live_url);
+            }
+            if (res.data?.display_domain) {
+                setDisplayDomain(res.data.display_domain);
+            }
+            setDomainMessage({
+                type: 'success',
+                text: res.data?.message || 'Domain kustom berhasil dilepas.',
+            });
+        } catch (err) {
+            setDomainMessage({
+                type: 'error',
+                text: err.response?.data?.message || 'Gagal melepas domain kustom.',
+            });
+        } finally {
+            setIsRemovingDomain(false);
         }
     };
 
@@ -524,6 +579,7 @@ export default function Builder({
         e.preventDefault();
         setDomainSaving(true);
         setDomainMessage(null);
+        setDnsVerificationResult(null);
 
         try {
             const res = await axios.post(`/projects/${project.id}/custom-domain`, {
@@ -538,9 +594,22 @@ export default function Builder({
 
             const data = res.data;
             if (data.status === 'success') {
+                const cleanSaved = data.custom_domain || customDomainInput.trim();
+                setSavedCustomDomain(cleanSaved);
+                setCustomDomainInput(cleanSaved);
+                setIsCustomDomainVerified(Boolean(data.custom_domain_verified));
+                if (data.live_url) {
+                    setFullLiveUrl(data.live_url);
+                }
+                if (data.display_domain) {
+                    setDisplayDomain(data.display_domain);
+                }
+                if (data.dns) {
+                    setDnsVerificationResult(data.dns);
+                }
                 setDomainMessage({
                     type: 'success',
-                    text: 'Domain kustom berhasil disimpan. Menunggu propagasi DNS CNAME.',
+                    text: data.message || 'Domain kustom berhasil disimpan.',
                 });
             } else {
                 setDomainMessage({
@@ -551,7 +620,7 @@ export default function Builder({
         } catch (err) {
             setDomainMessage({
                 type: 'error',
-                text: 'Koneksi jaringan terputus.',
+                text: err.response?.data?.message || 'Gagal menyimpan domain kustom. Periksa format domain dan koneksi Anda.',
             });
         } finally {
             setDomainSaving(false);
@@ -1381,17 +1450,21 @@ export default function Builder({
                                                 <tr>
                                                     <td className="p-2 font-bold text-honk-blue">A</td>
                                                     <td className="p-2 font-bold">@</td>
-                                                    <td className="p-2 text-slate-900 font-bold">103.127.133.45</td>
+                                                    <td className="p-2 text-slate-900 font-bold">{serverIp || 'Gunakan CNAME di bawah'}</td>
                                                     <td className="p-2 text-slate-500">Auto (3600)</td>
                                                     <td className="p-2 text-right">
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => copyToClipboard('103.127.133.45', 'ip_root')}
-                                                            className="p-1 px-2 rounded bg-slate-100 hover:bg-blue-50 hover:text-honk-blue transition text-[10px] font-sans font-semibold inline-flex items-center space-x-1"
-                                                        >
-                                                            {copiedField === 'ip_root' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
-                                                            <span>{copiedField === 'ip_root' ? 'Disalin' : 'Salin IP'}</span>
-                                                        </button>
+                                                        {serverIp ? (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => copyToClipboard(serverIp, 'ip_root')}
+                                                                className="p-1 px-2 rounded bg-slate-100 hover:bg-blue-50 hover:text-honk-blue transition text-[10px] font-sans font-semibold inline-flex items-center space-x-1"
+                                                            >
+                                                                {copiedField === 'ip_root' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                                                                <span>{copiedField === 'ip_root' ? 'Disalin' : 'Salin IP'}</span>
+                                                            </button>
+                                                        ) : (
+                                                            <span className="text-[10px] text-slate-400 font-sans">Otomatis di Produksi</span>
+                                                        )}
                                                     </td>
                                                 </tr>
                                             </tbody>
@@ -1419,7 +1492,14 @@ export default function Builder({
                                             <tbody className="divide-y divide-slate-100 text-slate-800">
                                                 <tr>
                                                     <td className="p-2 font-bold text-purple-600">CNAME</td>
-                                                    <td className="p-2 font-bold">{customDomainInput ? (customDomainInput.split('.')[0] === 'www' ? 'www' : customDomainInput.split('.')[0]) : 'app'}</td>
+                                                    <td className="p-2 font-bold">
+                                                        {(() => {
+                                                            const clean = (customDomainInput || '').trim().replace(/^https?:\/\//i, '').split('/')[0];
+                                                            const parts = clean.split('.').filter(Boolean);
+                                                            if (parts.length >= 3) return parts[0];
+                                                            return 'www';
+                                                        })()}
+                                                    </td>
                                                     <td className="p-2 text-slate-900 font-bold">{project.subdomain}.{baseDomain || 'domainanda.com'}</td>
                                                     <td className="p-2 text-slate-500">Auto (3600)</td>
                                                     <td className="p-2 text-right">
@@ -1452,13 +1532,13 @@ export default function Builder({
                             {/* Tombol Uji & Verifikasi Status DNS */}
                             <div className="pt-1 flex flex-col sm:flex-row items-center justify-between gap-3 border-t border-slate-100">
                                 <div>
-                                    {project.custom_domain && (
-                                        <div className="flex items-center space-x-1.5 text-slate-600 text-xs">
+                                    {savedCustomDomain && (
+                                        <div className="flex flex-wrap items-center gap-1.5 text-slate-600 text-xs">
                                             <span>Domain Tersimpan:</span>
                                             <span className="font-bold font-mono text-slate-900 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
-                                                {project.custom_domain}
+                                                {savedCustomDomain}
                                             </span>
-                                            {project.custom_domain_verified ? (
+                                            {isCustomDomainVerified ? (
                                                 <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-700 font-bold text-[10px] uppercase">
                                                     Aktif & Terverifikasi
                                                 </span>
@@ -1467,6 +1547,16 @@ export default function Builder({
                                                     Menunggu Verifikasi
                                                 </span>
                                             )}
+                                            <button
+                                                type="button"
+                                                onClick={handleRemoveCustomDomain}
+                                                disabled={isRemovingDomain}
+                                                className="inline-flex items-center space-x-1 px-2 py-0.5 rounded bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-[10px] transition disabled:opacity-50"
+                                                title="Lepas domain kustom"
+                                            >
+                                                <Trash2 className="w-3 h-3" />
+                                                <span>{isRemovingDomain ? 'Melepas...' : 'Lepas'}</span>
+                                            </button>
                                         </div>
                                     )}
                                 </div>
@@ -1474,7 +1564,7 @@ export default function Builder({
                                 <button
                                     type="button"
                                     onClick={handleVerifyDns}
-                                    disabled={isVerifyingDns || !project.custom_domain}
+                                    disabled={isVerifyingDns || !savedCustomDomain}
                                     className="w-full sm:w-auto px-4 py-2 rounded-button bg-honk-blue hover:bg-blue-600 text-white font-bold uppercase tracking-wider text-xs transition shadow-soft flex items-center justify-center space-x-1.5 disabled:opacity-50"
                                 >
                                     {isVerifyingDns ? (
@@ -1500,17 +1590,22 @@ export default function Builder({
                                             : 'bg-amber-50 border-amber-200 text-amber-900'
                                     }`}
                                 >
-                                    <div className="flex items-center space-x-2 font-bold">
+                                    <div className="flex items-start space-x-2 font-bold">
                                         {dnsVerificationResult.status === 'success' ? (
-                                            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                                            <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0 mt-0.5" />
                                         ) : (
-                                            <AlertCircle className="w-4 h-4 text-amber-600" />
+                                            <AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
                                         )}
-                                        <span>{dnsVerificationResult.message}</span>
+                                        <span className="leading-relaxed">{dnsVerificationResult.message}</span>
                                     </div>
                                     {dnsVerificationResult.resolved_ips && dnsVerificationResult.resolved_ips.length > 0 && (
                                         <p className="font-mono text-[11px] text-slate-600">
-                                            Catatan Record A Terdeteksi: {dnsVerificationResult.resolved_ips.join(', ')}
+                                            Record A Terdeteksi: {dnsVerificationResult.resolved_ips.join(', ')}
+                                        </p>
+                                    )}
+                                    {dnsVerificationResult.resolved_targets && dnsVerificationResult.resolved_targets.length > 0 && (
+                                        <p className="font-mono text-[11px] text-slate-600">
+                                            Record CNAME Terdeteksi: {dnsVerificationResult.resolved_targets.join(', ')}
                                         </p>
                                     )}
                                 </div>

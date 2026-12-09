@@ -3290,4 +3290,513 @@ PHP;
             $project->delete();
         }
     }
+
+    public function test_admin_design_template_css_variables_and_tokens_are_compiled_and_enforced_during_generation(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro', 'ai_credits' => 50000]);
+
+        $template = \App\Models\DesignTemplate::create([
+            'name' => 'Slush Obsidian Test',
+            'category' => 'saas',
+            'design_md' => "# Slush Obsidian Dark Mode\n- Mode: Dark Mode\n- Background utama: #0f172a\n- Aksen tombol utama: #a3e635\n- Tipografi: Space Grotesk untuk heading dan body.",
+            'css_variables' => ":root {\n  --bg-obsidian: #0f172a;\n  --accent-lime: #a3e635;\n}",
+            'tailwind_v4' => "@theme {\n  --color-brand-orange: #f97316;\n}",
+            'design_tokens' => json_encode(['radius' => ['card' => '20px']]),
+            'is_active' => true,
+        ]);
+
+        $subdomain = 'tadmdes' . substr(uniqid(), -5);
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Studio Slush App',
+            'subdomain' => $subdomain,
+            'storage_path' => config('ai_agent.workspaces_root') . '/' . $subdomain,
+            'description' => 'Aplikasi manajemen produk modern dengan tampilan template Slush Obsidian.',
+            'requirements' => 'Tampilkan hero, katalog produk, dan kontak sesuai template desain pilihan.',
+            'tech_stack' => 'laravel',
+            'design_template_id' => $template->id,
+            'status' => 'building',
+        ]);
+
+        try {
+            $capturedSystemPrompt = '';
+            $capturedUserPrompt = '';
+            $capturedDesignIssues = [];
+
+            $genericOffDesignHtml = '<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Generic</title></head><body class="bg-white text-slate-900"><header><nav>Studio Slush</nav></header><main><section><h1>Aplikasi Manajemen Produk</h1><p>Kelola katalog produk dan inventaris perusahaan Anda dengan mudah dan cepat.</p></section></main><footer><p>Hak Cipta 2026 Studio Slush</p></footer></body></html>';
+
+            $compliantHtml = '<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Studio Slush</title><link rel="stylesheet" href="/design-theme.css"><link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;600;700&display=swap" rel="stylesheet"><style>body{background:var(--bg-obsidian,#0f172a);color:#f8fafc;font-family:"Space Grotesk",sans-serif;}.btn-cta{background:var(--accent-lime,#a3e635);color:#0f172a;}</style></head><body class="bg-[#0f172a] text-white"><header><nav>Studio Slush</nav></header><main><section><h1>Aplikasi Manajemen Produk</h1><p>Kelola katalog produk dan inventaris perusahaan Anda dengan antarmuka Slush Obsidian.</p><button class="btn-cta">Mulai Sekarang</button></section></main><footer><p>Hak Cipta 2026 Studio Slush</p></footer></body></html>';
+
+            $mockRouter = \Mockery::mock(\App\Services\Ai\MultiAiRouterService::class);
+            $mockRouter->shouldReceive('chatWithFailover')->once()->andReturnUsing(
+                function ($messages, $tools, $systemPrompt) use (&$capturedSystemPrompt, &$capturedUserPrompt, $genericOffDesignHtml) {
+                    $capturedSystemPrompt = (string) $systemPrompt;
+                    $capturedUserPrompt = (string) ($messages[0]['content'] ?? '');
+
+                    return [
+                        'provider_id' => 1,
+                        'provider_used' => 'Mock AI',
+                        'model_used' => 'deepseek-v4-pro',
+                        'usage' => ['total_tokens' => 500],
+                        'message' => [
+                            'content' => 'Menulis berkas awal.',
+                            'tool_calls' => [
+                                [
+                                    'id' => 'td_db',
+                                    'function' => [
+                                        'name' => 'write_file',
+                                        'arguments' => json_encode([
+                                            'relative_path' => 'includes/db.php',
+                                            'content' => "<?php\n\$pdo = new PDO('sqlite:' . __DIR__ . '/../database/database.sqlite');\n\$pdo->exec('CREATE TABLE IF NOT EXISTS products (id INTEGER PRIMARY KEY, name TEXT)');\n",
+                                        ]),
+                                    ],
+                                ],
+                                [
+                                    'id' => 'td_api',
+                                    'function' => [
+                                        'name' => 'write_file',
+                                        'arguments' => json_encode([
+                                            'relative_path' => 'public/api.php',
+                                            'content' => "<?php\nrequire_once __DIR__ . '/../includes/db.php';\nheader('Content-Type: application/json');\necho json_encode(['status' => 'ok', 'data' => []]);\n",
+                                        ]),
+                                    ],
+                                ],
+                                [
+                                    'id' => 'td_idx_bad',
+                                    'function' => [
+                                        'name' => 'write_file',
+                                        'arguments' => json_encode([
+                                            'relative_path' => 'public/index.php',
+                                            'content' => $genericOffDesignHtml,
+                                        ]),
+                                    ],
+                                ],
+                            ],
+                        ],
+                    ];
+                }
+            );
+
+            $mockRouter->shouldReceive('chatWithToolResults')->once()->andReturnUsing(
+                function ($messages, $tools, $systemPrompt, $toolCalls, $toolResults) use (&$capturedDesignIssues, $compliantHtml) {
+                    $last = $toolResults[count($toolResults) - 1] ?? [];
+                    $capturedDesignIssues = $last['result']['missing_requirements'] ?? [];
+
+                    return [
+                        'provider_id' => 1,
+                        'provider_used' => 'Mock AI',
+                        'model_used' => 'deepseek-v4-pro',
+                        'usage' => ['total_tokens' => 700],
+                        'message' => [
+                            'content' => 'Tampilan diperbaiki sesuai Template Resmi Slush Obsidian.',
+                            'tool_calls' => [[
+                                'id' => 'td_idx_good',
+                                'function' => [
+                                    'name' => 'write_file',
+                                    'arguments' => json_encode([
+                                        'relative_path' => 'public/index.php',
+                                        'content' => $compliantHtml,
+                                    ]),
+                                ],
+                            ]],
+                        ],
+                    ];
+                }
+            );
+
+            $generator = new \App\Services\Ai\ProjectGeneratorService(
+                $mockRouter,
+                new \App\Services\Ai\WorkspaceToolExecutor()
+            );
+
+            $res = $generator->generate($project);
+            $this->assertEquals('success', $res['status']);
+
+            // 1. Verifikasi kontrak desain & isi LENGKAP DESIGN.md bawaan admin masuk di System Prompt (otoritas tertinggi setiap putaran)
+            $this->assertStringContainsString('KONTRAK DESAIN WAJIB', $capturedSystemPrompt);
+            $this->assertStringContainsString('DOKUMEN DESIGN.MD LENGKAP', $capturedSystemPrompt);
+            $this->assertStringContainsString('# Slush Obsidian Dark Mode', $capturedSystemPrompt);
+            $this->assertStringContainsString('KONTRAK DESAIN WAJIB', $capturedUserPrompt);
+            $this->assertStringContainsString('#0f172a', $capturedUserPrompt);
+            $this->assertStringContainsString('--bg-obsidian', $capturedUserPrompt);
+
+            // 1b. Verifikasi template tema terang (`**Theme:** light` meski ada CTA hitam `#000000` seperti Slush) tidak salah dideteksi dark mode
+            $lightTpl = new \App\Models\DesignTemplate([
+                'name' => 'Slush Light Check',
+                'category' => 'landing-page',
+                'design_md' => "# Slush Light\n**Theme:** light\n| Carbon | `#000000` | `--color-carbon` | filled CTA background, #000000 |\n| Sky Wash | `#dceeff` | `--color-sky-wash` | Hero background |",
+            ]);
+            $lightProj = new Project(['name' => 'Light Demo', 'subdomain' => 'lightdemo', 'design_template_id' => 999]);
+            $lightProj->setRelation('designTemplate', $lightTpl);
+            $lightSig = app(\App\Services\Ai\DesignSystemHelper::class)->extractDesignSignature($lightProj, $lightTpl->design_md);
+            $this->assertFalse($lightSig['is_dark']);
+
+            // 2. Verifikasi public/design-theme.css terkompilasi utuh (css_variables + tailwind_v4 + design_tokens + Google Fonts)
+            $themeCssPath = $project->absolute_storage_path . '/public/design-theme.css';
+            $this->assertFileExists($themeCssPath);
+            $themeCss = file_get_contents($themeCssPath);
+            $this->assertStringContainsString('--bg-obsidian: #0f172a', $themeCss);
+            $this->assertStringContainsString('--color-brand-orange: #f97316', $themeCss);
+            $this->assertStringContainsString('--radius-card: 20px', $themeCss);
+            $this->assertStringContainsString('Space+Grotesk', $themeCss);
+
+            // 3. Verifikasi putaran pertama yang generik/menyimpang ditolak oleh validator desain
+            $issuesJoined = implode(' | ', $capturedDesignIssues);
+            $this->assertStringContainsString('Slush Obsidian Test', $issuesJoined);
+            $this->assertStringContainsString('DARK MODE', $issuesJoined);
+            $this->assertStringContainsString('Space Grotesk', $issuesJoined);
+
+            // 4. Verifikasi preview route /workspaces/{sub} me-rewrite /design-theme.css dan menyajikan CSS 200 OK
+            $previewResp = $this->get("/workspaces/{$subdomain}");
+            $previewResp->assertStatus(200);
+            $this->assertStringContainsString("href=\"/workspaces/{$subdomain}/design-theme.css\"", $previewResp->getContent());
+
+            $cssResp = $this->get("/workspaces/{$subdomain}/design-theme.css");
+            $cssResp->assertStatus(200);
+        } finally {
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+            $template->delete();
+        }
+    }
+
+    public function test_custom_uploaded_design_md_overrides_admin_template_and_is_enforced(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro', 'ai_credits' => 50000]);
+
+        $template = \App\Models\DesignTemplate::create([
+            'name' => 'Template Admin Lain',
+            'category' => 'saas',
+            'design_md' => '# Template Admin Biru (#1d4ed8)',
+            'css_variables' => ':root { --admin-blue: #1d4ed8; }',
+            'is_active' => true,
+        ]);
+
+        $customMdContent = <<<'MD'
+# Custom Coral Studio Design System
+- Primary Accent: #ff5500
+- Deep Charcoal Surface: #1c1917
+- Typography: Outfit
+
+```css
+:root {
+    --brand-coral: #ff5500;
+    --surface-charcoal: #1c1917;
+}
+```
+MD;
+
+        $mdUpload = \Illuminate\Http\UploadedFile::fake()->createWithContent('custom-brand.md', $customMdContent);
+        $subdomain = 'tcustmd' . substr(uniqid(), -5);
+        $project = null;
+
+        try {
+            $resp = $this->actingAs($user)
+                ->withHeaders(['X-Async-Steps' => '1'])
+                ->postJson('/projects', [
+                    'name' => 'Brand Kustom Coral',
+                    'subdomain' => $subdomain,
+                    'description' => 'Website agensi kreatif memakai DESIGN.md unggahan pengguna.',
+                    'tech_stack' => 'laravel',
+                    'design_template_id' => $template->id,
+                    'custom_design_md_file' => $mdUpload,
+                ]);
+
+            $resp->assertStatus(200)->assertJson(['status' => 'initialized']);
+
+            $project = Project::where('subdomain', $subdomain)->firstOrFail();
+            // Custom DESIGN.md WAJIB menggantikan design_template_id
+            $this->assertNull($project->design_template_id);
+            $this->assertStringContainsString('#ff5500', (string) $project->custom_design_md);
+
+            // DESIGN.md, public/design-theme.css, dan PROJECT_CONTEXT.md harus memakai desain kustom (bukan template admin)
+            $designMdDisk = file_get_contents($project->absolute_storage_path . '/DESIGN.md');
+            $this->assertStringContainsString('Custom Coral Studio Design System', $designMdDisk);
+            $this->assertStringNotContainsString('--admin-blue', $designMdDisk);
+
+            $themeCssPath = $project->absolute_storage_path . '/public/design-theme.css';
+            $this->assertFileExists($themeCssPath);
+            $themeCss = file_get_contents($themeCssPath);
+            $this->assertStringContainsString('--brand-coral: #ff5500', $themeCss);
+            $this->assertStringContainsString('Outfit', $themeCss);
+            $this->assertStringNotContainsString('--admin-blue', $themeCss);
+
+            $contextMd = file_get_contents($project->absolute_storage_path . '/PROJECT_CONTEXT.md');
+            $this->assertStringContainsString('--brand-coral: #ff5500', $contextMd);
+        } finally {
+            if ($project) {
+                \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+                $project->delete();
+            }
+            $template->delete();
+        }
+    }
+
+    public function test_custom_domain_reserved_subdomain_prefix_is_not_blocked_and_serves_website(): void
+    {
+        $provisioner = app(\App\Services\Hosting\SubdomainProvisioner::class);
+        $settings = app(\App\Services\SiteSettingService::class);
+        $prevGroup = $settings->getGroup('hosting_subdomain', []);
+
+        $user = User::where('role', 'user')->first();
+        $subdomain = 'tcdpref' . substr(uniqid(), -5);
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Toko App Custom Prefix',
+            'subdomain' => $subdomain,
+            'description' => 'Uji custom domain berawalan app. dan www.',
+            'tech_stack' => 'laravel',
+            'storage_path' => config('ai_agent.workspaces_root') . '/' . $subdomain,
+            'custom_domain' => 'app.tokoanda.com',
+            'custom_domain_verified' => true,
+            'status' => 'active',
+        ]);
+
+        try {
+            $settings->setGroup('hosting_subdomain', [
+                'mode' => 'subdomain_cpanel',
+                'root_domain' => 'app.sividev.com',
+            ]);
+
+            // Domain utama & subdomain tercadang platform tetap diblokir
+            $this->assertTrue($provisioner->isMainPlatformHost('app.sividev.com'));
+            $this->assertTrue($provisioner->isMainPlatformHost('www.app.sividev.com'));
+            $this->assertTrue($provisioner->isMainPlatformHost('mail.app.sividev.com'));
+
+            // Custom domain eksternal yang berawalan www./app./admin./api. TIDAK boleh diblokir
+            $this->assertFalse($provisioner->isMainPlatformHost('app.tokoanda.com'));
+            $this->assertFalse($provisioner->isMainPlatformHost('www.tokoanda.com'));
+            $this->assertFalse($provisioner->isMainPlatformHost('admin.tokoanda.com'));
+            $this->assertFalse($provisioner->isMainPlatformHost('api.tokoanda.com'));
+
+            \Illuminate\Support\Facades\File::ensureDirectoryExists($project->absolute_storage_path . '/public');
+            \Illuminate\Support\Facades\File::put(
+                $project->absolute_storage_path . '/public/index.php',
+                '<!doctype html><html><head><title>App Toko Anda</title></head><body><h1>Berhasil Melayani Custom Domain app.tokoanda.com</h1></body></html>'
+            );
+
+            $resp = $this->get('http://app.tokoanda.com/');
+            $resp->assertStatus(200);
+            $this->assertStringContainsString('Berhasil Melayani Custom Domain app.tokoanda.com', $resp->getContent());
+        } finally {
+            $settings->setGroup('hosting_subdomain', $prevGroup);
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+        }
+    }
+
+    public function test_custom_domain_cpanel_provisioning_and_full_lifecycle(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro']);
+
+        $otherUser = User::create([
+            'name' => 'Pemilik Lain',
+            'email' => 'other_' . uniqid() . '@example.com',
+            'password' => bcrypt('password123'),
+            'role' => 'user',
+            'plan' => 'pro',
+            'email_verified_at' => now(),
+        ]);
+
+        $settings = app(\App\Services\SiteSettingService::class);
+        $prevGroup = $settings->getGroup('hosting_subdomain', []);
+
+        $subdomain = 'tcdcp' . substr(uniqid(), -5);
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Toko Domain cPanel',
+            'subdomain' => $subdomain,
+            'description' => 'Uji pendaftaran domain kustom otomatis ke cPanel & AutoSSL.',
+            'tech_stack' => 'laravel',
+            'storage_path' => config('ai_agent.workspaces_root') . '/' . $subdomain,
+            'status' => 'active',
+        ]);
+
+        try {
+            $settings->setGroup('hosting_subdomain', [
+                'mode' => 'subdomain_cpanel',
+                'root_domain' => 'app.sividev.com',
+                'cpanel_host' => '127.0.0.1',
+                'cpanel_port' => '2083',
+                'cpanel_username' => 'appsividev',
+                'cpanel_api_token' => \Illuminate\Support\Facades\Crypt::encryptString('TEST_TOKEN_CD'),
+                'cpanel_document_root' => 'public_html',
+            ]);
+
+            $cpanelCalls = [];
+            \Illuminate\Support\Facades\Http::fake(function ($request) use (&$cpanelCalls) {
+                $url = $request->url();
+                $cpanelCalls[] = $url;
+
+                if (str_contains($url, 'cpanel_jsonapi_module=Park') && str_contains($url, 'cpanel_jsonapi_func=park')) {
+                    return \Illuminate\Support\Facades\Http::response([
+                        'cpanelresult' => ['data' => [['result' => 1, 'reason' => 'OK']]],
+                    ], 200);
+                }
+                if (str_contains($url, 'cpanel_jsonapi_module=Park') && str_contains($url, 'cpanel_jsonapi_func=unpark')) {
+                    return \Illuminate\Support\Facades\Http::response([
+                        'cpanelresult' => ['data' => [['result' => 1, 'reason' => 'Unparked']]],
+                    ], 200);
+                }
+                if (str_contains($url, '/execute/SSL/start_autossl_check')) {
+                    return \Illuminate\Support\Facades\Http::response(['status' => 1], 200);
+                }
+
+                return \Illuminate\Support\Facades\Http::response(['status' => 1], 200);
+            });
+
+            // 1. User lain tidak boleh mengubah domain kustom proyek ini (403)
+            $this->actingAs($otherUser)
+                ->postJson("/projects/{$project->id}/custom-domain", ['custom_domain' => 'hacker.com'])
+                ->assertStatus(403);
+
+            // 2. Simpan domain kustom oleh pemilik -> langsung mendaftar Park::park + start_autossl_check
+            $saveResp = $this->actingAs($user)
+                ->postJson("/projects/{$project->id}/custom-domain", [
+                    'custom_domain' => 'https://TokoKeren.ID/',
+                ]);
+
+            $saveResp->assertStatus(200)
+                ->assertJson([
+                    'status' => 'success',
+                    'custom_domain' => 'tokokeren.id',
+                    'custom_domain_verified' => true,
+                    'live_url' => 'https://tokokeren.id',
+                ]);
+
+            $joinedCalls = implode("\n", $cpanelCalls);
+            $this->assertStringContainsString('cpanel_jsonapi_module=Park', $joinedCalls);
+            $this->assertStringContainsString('domain=tokokeren.id', $joinedCalls);
+            $this->assertStringContainsString('/execute/SSL/start_autossl_check', $joinedCalls);
+
+            // 3. Lepas domain kustom -> memanggil Park::unpark dan membersihkan DB
+            $delResp = $this->actingAs($user)
+                ->deleteJson("/projects/{$project->id}/custom-domain");
+
+            $delResp->assertStatus(200)
+                ->assertJson([
+                    'status' => 'success',
+                    'custom_domain' => null,
+                    'custom_domain_verified' => false,
+                ]);
+
+            $this->assertStringContainsString('cpanel_jsonapi_func=unpark', implode("\n", $cpanelCalls));
+            $this->assertNull($project->fresh()->custom_domain);
+        } finally {
+            $settings->setGroup('hosting_subdomain', $prevGroup);
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+            $otherUser->delete();
+        }
+    }
+
+    public function test_android_icon_generator_uses_real_website_header_logo_svg_and_highres_monogram(): void
+    {
+        if (!extension_loaded('gd')) {
+            $this->markTestSkipped('Ekstensi PHP GD tidak aktif.');
+        }
+
+        $iconGen = app(\App\Services\Hosting\AndroidIconGenerator::class);
+        $baseTmp = storage_path('app/test_apk_icons_' . uniqid());
+        \Illuminate\Support\Facades\File::ensureDirectoryExists("{$baseTmp}/case1/uploads");
+        \Illuminate\Support\Facades\File::ensureDirectoryExists("{$baseTmp}/case2");
+        \Illuminate\Support\Facades\File::ensureDirectoryExists("{$baseTmp}/case3");
+
+        try {
+            // Kasus 1: Web punya <img> logo di <header> (bahkan nama file bebas, bukan logo.png)
+            $logoCanvas = imagecreatetruecolor(128, 128);
+            $brandRed = imagecolorallocate($logoCanvas, 220, 38, 38);
+            $gold = imagecolorallocate($logoCanvas, 250, 204, 21);
+            imagefilledrectangle($logoCanvas, 0, 0, 127, 127, $brandRed);
+            imagefilledellipse($logoCanvas, 64, 64, 70, 70, $gold);
+            imagepng($logoCanvas, "{$baseTmp}/case1/uploads/my_store_brand_2026.png");
+            imagedestroy($logoCanvas);
+
+            \Illuminate\Support\Facades\File::put(
+                "{$baseTmp}/case1/index.php",
+                '<!doctype html><html><head><title>Toko Merah</title></head><body><header><nav><a href="/"><img src="/uploads/my_store_brand_2026.png" alt="Logo Toko Merah"></a></nav></header><main><h1>Konten</h1></main></body></html>'
+            );
+
+            $logs1 = [];
+            $entries1 = $iconGen->generateApkIconEntries("{$baseTmp}/case1", 'Toko Merah', $logs1);
+            $this->assertArrayHasKey('res/mipmap-xxxhdpi-v4/ic_launcher.png', $entries1);
+            $this->assertArrayHasKey('res/mipmap-xxxhdpi-v4/ic_launcher_round.png', $entries1);
+            $this->assertStringContainsString('my_store_brand_2026.png', implode("\n", $logs1));
+
+            // Verifikasi piksel tengah ikon APK benar-benar warna emas dari logo asli web (bukan biru default!)
+            $rendered1 = imagecreatefromstring($entries1['res/mipmap-xxxhdpi-v4/ic_launcher.png']);
+            $this->assertNotFalse($rendered1);
+            $this->assertEquals(192, imagesx($rendered1));
+            $this->assertEquals(192, imagesy($rendered1));
+            $centerRgba = imagecolorat($rendered1, 96, 96);
+            $r = ($centerRgba >> 16) & 0xFF;
+            $g = ($centerRgba >> 8) & 0xFF;
+            $b = $centerRgba & 0xFF;
+            $this->assertGreaterThan(200, $r);
+            $this->assertGreaterThan(170, $g);
+            $this->assertLessThan(80, $b);
+            imagedestroy($rendered1);
+
+            // Kasus 2: Web tidak punya gambar raster, tapi punya logo <svg> inline di <header> dengan warna brand #ff5500
+            \Illuminate\Support\Facades\File::put(
+                "{$baseTmp}/case2/index.php",
+                '<!doctype html><html><head><title>Coral Studio</title></head><body><header><nav><a href="/" class="flex items-center gap-2"><div class="w-10 h-10 rounded-xl bg-[#ff5500] text-white flex items-center justify-center"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/></svg></div><span>Coral Studio</span></a></nav></header></body></html>'
+            );
+
+            $logs2 = [];
+            $entries2 = $iconGen->generateApkIconEntries("{$baseTmp}/case2", 'Coral Studio', $logs2);
+            $this->assertArrayHasKey('res/mipmap-xxxhdpi-v4/ic_launcher.png', $entries2);
+            $this->assertStringContainsString('logo SVG header website', implode("\n", $logs2));
+            $this->assertStringContainsString('#ff5500', implode("\n", $logs2));
+
+            $rendered2 = imagecreatefromstring($entries2['res/mipmap-xxxhdpi-v4/ic_launcher.png']);
+            $this->assertNotFalse($rendered2);
+            // Hitung piksel foreground putih dari SVG yang tergambar nyata (harus signifikan, bukan titik kecil)
+            $whitePixels = 0;
+            for ($y = 20; $y < 172; $y += 2) {
+                for ($x = 20; $x < 172; $x += 2) {
+                    $c = imagecolorat($rendered2, $x, $y);
+                    if ((($c >> 16) & 0xFF) > 220 && (($c >> 8) & 0xFF) > 220 && ($c & 0xFF) > 220) {
+                        $whitePixels++;
+                    }
+                }
+            }
+            $this->assertGreaterThan(80, $whitePixels, 'Logo SVG header harus tergambar tegas & jelas di ikon APK.');
+            imagedestroy($rendered2);
+
+            // Kasus 3: Web polos tanpa gambar & tanpa SVG -> monogram HD besar dengan warna brand dari design-theme.css
+            \Illuminate\Support\Facades\File::put(
+                "{$baseTmp}/case3/design-theme.css",
+                ":root {\n  --color-primary: #10b981;\n}\n"
+            );
+            \Illuminate\Support\Facades\File::put(
+                "{$baseTmp}/case3/index.php",
+                '<!doctype html><html><head><title>Budi Mart</title></head><body><header><nav>Budi Mart</nav></header></body></html>'
+            );
+
+            $logs3 = [];
+            $entries3 = $iconGen->generateApkIconEntries("{$baseTmp}/case3", 'Budi Mart', $logs3);
+            $this->assertArrayHasKey('res/mipmap-xxxhdpi-v4/ic_launcher.png', $entries3);
+            $this->assertStringContainsString('#10b981', implode("\n", $logs3));
+
+            $rendered3 = imagecreatefromstring($entries3['res/mipmap-xxxhdpi-v4/ic_launcher.png']);
+            $this->assertNotFalse($rendered3);
+            $monoWhitePixels = 0;
+            for ($y = 20; $y < 172; $y += 2) {
+                for ($x = 20; $x < 172; $x += 2) {
+                    $c = imagecolorat($rendered3, $x, $y);
+                    if ((($c >> 16) & 0xFF) > 220 && (($c >> 8) & 0xFF) > 220 && ($c & 0xFF) > 220) {
+                        $monoWhitePixels++;
+                    }
+                }
+            }
+            $this->assertGreaterThan(150, $monoWhitePixels, 'Monogram fallback harus berukuran besar HD, bukan titik kecil.');
+            imagedestroy($rendered3);
+        } finally {
+            \Illuminate\Support\Facades\File::deleteDirectory($baseTmp);
+        }
+    }
 }

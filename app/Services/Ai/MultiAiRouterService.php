@@ -169,7 +169,8 @@ class MultiAiRouterService
                             continue;
                         }
 
-                        $openAiPayload = $this->buildOpenAiChatPayload($currentModel, $formattedMessages, $tools, $normalizedBase);
+                        $openAiMessages = $this->attachOpenAiImages($formattedMessages, $attachments, $normalizedBase);
+                        $openAiPayload = $this->buildOpenAiChatPayload($currentModel, $openAiMessages, $tools, $normalizedBase);
                         $endpoint = rtrim($normalizedBase, '/') . '/chat/completions';
                         if ($isGemini) {
                             $endpoint .= (str_contains($endpoint, '?') ? '&' : '?') . 'key=' . urlencode($apiKey);
@@ -992,6 +993,27 @@ class MultiAiRouterService
             unset($retryPayload['tools'], $retryPayload['tool_choice']);
             $changed = true;
         }
+        if (
+            (str_contains($lower, 'image') || str_contains($lower, 'vision') || str_contains($lower, 'multimodal') || str_contains($lower, 'image_url') || str_contains($lower, 'must be a string'))
+            && isset($retryPayload['messages']) && is_array($retryPayload['messages'])
+        ) {
+            $stripped = false;
+            foreach ($retryPayload['messages'] as $idx => $msg) {
+                if (isset($msg['content']) && is_array($msg['content'])) {
+                    $textParts = [];
+                    foreach ($msg['content'] as $part) {
+                        if (($part['type'] ?? '') === 'text' && isset($part['text'])) {
+                            $textParts[] = (string) $part['text'];
+                        }
+                    }
+                    $retryPayload['messages'][$idx]['content'] = implode("\n", $textParts);
+                    $stripped = true;
+                }
+            }
+            if ($stripped) {
+                $changed = true;
+            }
+        }
 
         if ($changed) {
             $retryResp = $requestHttp->post($endpoint, $retryPayload);
@@ -1348,6 +1370,46 @@ class MultiAiRouterService
             return $clean . '/v1';
         }
         return $clean;
+    }
+
+    private function attachOpenAiImages(array $messages, array $attachments, string $baseUrl): array
+    {
+        if (empty($attachments) || empty($messages)) {
+            return $messages;
+        }
+
+        // DeepSeek API saat ini bersifat text-only; hindari round-trip 400 untuk image_url
+        if (str_contains(strtolower($baseUrl), 'deepseek.com')) {
+            return $messages;
+        }
+
+        $imageParts = [];
+        foreach ($attachments as $att) {
+            if (!empty($att['base64']) && !empty($att['mime_type']) && str_starts_with((string) $att['mime_type'], 'image/')) {
+                $imageParts[] = [
+                    'type' => 'image_url',
+                    'image_url' => [
+                        'url' => 'data:' . $att['mime_type'] . ';base64,' . $att['base64'],
+                    ],
+                ];
+            }
+        }
+
+        if (empty($imageParts)) {
+            return $messages;
+        }
+
+        for ($i = count($messages) - 1; $i >= 0; $i--) {
+            if (($messages[$i]['role'] ?? '') === 'user' && is_string($messages[$i]['content'] ?? null)) {
+                $messages[$i]['content'] = array_merge(
+                    [['type' => 'text', 'text' => (string) $messages[$i]['content']]],
+                    $imageParts
+                );
+                break;
+            }
+        }
+
+        return $messages;
     }
 
     private function buildOpenAiChatPayload(string $model, array $messages, array $tools = [], string $baseUrl = ''): array

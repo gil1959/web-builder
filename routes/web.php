@@ -144,6 +144,10 @@ Route::middleware(['auth', 'verified'])->group(function () {
         ->middleware('pro.plan:custom_domain')
         ->name('projects.custom_domain');
 
+    Route::delete('/projects/{project}/custom-domain', [CustomDomainController::class, 'destroy'])
+        ->middleware('pro.plan:custom_domain')
+        ->name('projects.custom_domain.destroy');
+
     Route::post('/projects/{project}/verify-custom-domain', [CustomDomainController::class, 'verify'])
         ->middleware('pro.plan:custom_domain')
         ->name('projects.verify_custom_domain');
@@ -347,6 +351,12 @@ $serveWorkspaceResponse = function (\App\Models\Project $project, ?string $any, 
         $html = preg_replace(
             '/(src|href|poster)=([\"\'])\/(uploads|images)\//i',
             '$1=$2' . $cleanPrefix . '/$3/',
+            $html
+        );
+
+        $html = preg_replace(
+            '/href=([\"\'])\/(design-theme\.css)/i',
+            'href=$1' . $cleanPrefix . '/$2',
             $html
         );
 
