@@ -11,6 +11,8 @@ use Exception;
 
 class MultiAiRouterService
 {
+    public const CANCELLED_EXCEPTION_MESSAGE = 'GENERATION_CANCELLED_BY_USER';
+
     public function chatWithFailover(
         array $messages,
         array $tools = [],
@@ -65,6 +67,7 @@ class MultiAiRouterService
                 $handledFailure = false;
 
                 foreach ($models as $currentModel) {
+                    $this->throwIfCancelled($onHeartbeat);
                     if ($this->isModelExcluded($provider->id, $currentModel, $excludedModels)) {
                         continue;
                     }
@@ -99,8 +102,10 @@ class MultiAiRouterService
                                     break;
                                 }
                             } elseif ($lastException) {
+                                $this->throwIfCancelled($onHeartbeat, $lastException);
                                 $attemptErrors[] = $this->extractExceptionErrorInfo($provider->name, $currentModel, $lastException);
                             }
+                            $this->throwIfCancelled($onHeartbeat);
                             continue;
                         }
 
@@ -135,9 +140,11 @@ class MultiAiRouterService
                                     continue;
                                 }
                             } elseif ($lastException) {
+                                $this->throwIfCancelled($onHeartbeat, $lastException);
                                 $attemptErrors[] = $this->extractExceptionErrorInfo($provider->name, $currentModel, $lastException);
                                 continue;
                             }
+                            $this->throwIfCancelled($onHeartbeat);
                         }
 
                         // 3. OpenAI / OpenAI-Compatible Endpoints (termasuk /responses khusus Codex di api.openai.com)
@@ -249,6 +256,7 @@ class MultiAiRouterService
                             break;
                         }
                     } catch (\Throwable $modelException) {
+                        $this->throwIfCancelled($onHeartbeat, $modelException);
                         $lastException = $modelException;
                         $attemptErrors[] = $this->extractExceptionErrorInfo($provider->name, $currentModel, $modelException);
                         continue;
@@ -265,6 +273,7 @@ class MultiAiRouterService
                     ]);
                 }
             } catch (\Throwable $e) {
+                $this->throwIfCancelled($onHeartbeat, $e);
                 $attemptErrors[] = $this->extractExceptionErrorInfo($provider->name, (string) $provider->model_id, $e);
                 $provider->update([
                     'status' => 'active',
@@ -359,6 +368,7 @@ class MultiAiRouterService
                 }
 
                 foreach ($models as $currentModel) {
+                    $this->throwIfCancelled($onHeartbeat);
                     if ($this->isModelExcluded($provider->id, $currentModel, $excludedModels)) {
                         continue;
                     }
@@ -382,6 +392,9 @@ class MultiAiRouterService
                             if ($anthropicResult['ok']) {
                                 return $anthropicResult['result'];
                             }
+                            if (!empty($anthropicResult['exception'])) {
+                                $this->throwIfCancelled($onHeartbeat, $anthropicResult['exception']);
+                            }
                             if (!empty($anthropicResult['response'])) {
                                 $respA = $anthropicResult['response'];
                                 $attemptErrors[] = $this->extractHttpErrorInfo($provider->name, $currentModel, $respA);
@@ -390,6 +403,7 @@ class MultiAiRouterService
                                     break;
                                 }
                             }
+                            $this->throwIfCancelled($onHeartbeat);
                             continue;
                         }
 
@@ -647,11 +661,13 @@ class MultiAiRouterService
                             }
                         }
                     } catch (\Throwable $e) {
+                        $this->throwIfCancelled($onHeartbeat, $e);
                         $attemptErrors[] = $this->extractExceptionErrorInfo($provider->name, $currentModel, $e);
                         continue;
                     }
                 }
             } catch (\Throwable $e) {
+                $this->throwIfCancelled($onHeartbeat, $e);
                 $attemptErrors[] = $this->extractExceptionErrorInfo($provider->name, (string) $provider->model_id, $e);
                 continue;
             }
@@ -1276,15 +1292,32 @@ class MultiAiRouterService
 
         if ($onHeartbeat !== null) {
             $lastBeat = microtime(true);
+            $lastAbortProbe = microtime(true);
             $curlOpts[CURLOPT_NOPROGRESS] = false;
-            $curlOpts[CURLOPT_PROGRESSFUNCTION] = static function () use ($onHeartbeat, &$lastBeat): int {
+            $curlOpts[CURLOPT_PROGRESSFUNCTION] = static function () use ($onHeartbeat, &$lastBeat, &$lastAbortProbe): int {
                 $now = microtime(true);
                 if (($now - $lastBeat) >= 8.0) {
                     $lastBeat = $now;
+                    $lastAbortProbe = $now;
                     try {
-                        $onHeartbeat();
+                        if ($onHeartbeat(false) === false) {
+                            return 1;
+                        }
                     } catch (\Throwable $e) {
-                        // Abaikan error heartbeat agar request cURL tetap berjalan
+                        if ($e->getMessage() === self::CANCELLED_EXCEPTION_MESSAGE) {
+                            return 1;
+                        }
+                    }
+                } elseif (($now - $lastAbortProbe) >= 0.6) {
+                    $lastAbortProbe = $now;
+                    try {
+                        if ($onHeartbeat(true) === false) {
+                            return 1;
+                        }
+                    } catch (\Throwable $e) {
+                        if ($e->getMessage() === self::CANCELLED_EXCEPTION_MESSAGE) {
+                            return 1;
+                        }
                     }
                 }
                 return 0;
@@ -1298,6 +1331,33 @@ class MultiAiRouterService
                 'force_ip_resolve' => 'v4',
                 'curl' => $curlOpts,
             ]);
+    }
+
+    private function throwIfCancelled(?callable $onHeartbeat, ?\Throwable $e = null): void
+    {
+        if ($e !== null) {
+            if ($e->getMessage() === self::CANCELLED_EXCEPTION_MESSAGE) {
+                throw $e;
+            }
+            $msgLower = strtolower($e->getMessage());
+            if ($onHeartbeat !== null && (str_contains($msgLower, 'curl error 42') || str_contains($msgLower, 'aborted by callback'))) {
+                if ($onHeartbeat(true) === false) {
+                    throw new Exception(self::CANCELLED_EXCEPTION_MESSAGE, 0, $e);
+                }
+            }
+        }
+
+        if ($onHeartbeat !== null) {
+            try {
+                if ($onHeartbeat(true) === false) {
+                    throw new Exception(self::CANCELLED_EXCEPTION_MESSAGE);
+                }
+            } catch (\Throwable $hbErr) {
+                if ($hbErr->getMessage() === self::CANCELLED_EXCEPTION_MESSAGE) {
+                    throw $hbErr;
+                }
+            }
+        }
     }
 
     private function formatExhaustedErrorMessage(array $attemptErrors): string

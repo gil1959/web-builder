@@ -317,6 +317,19 @@ class ProjectController extends Controller
         $requestHost = $request->getHost();
 
         $runStep = function (?callable $onHeartbeat = null) use ($project, $generator, $requestHost): array {
+            if ($generator->isCancelled($project)) {
+                if ($project->status === 'building') {
+                    $generator->cleanupFailedProject($project);
+                }
+                return [
+                    'http_status' => 200,
+                    'payload' => [
+                        'status' => 'cancelled',
+                        'message' => 'Proses pembuatan proyek dihentikan oleh Anda. Ruang kerja sementara telah dibersihkan.',
+                    ],
+                ];
+            }
+
             if ($project->status === 'active') {
                 $liveUrl = app(\App\Services\Hosting\SubdomainProvisioner::class)->getProjectLiveUrl($project, $requestHost);
                 return [
@@ -346,6 +359,20 @@ class ProjectController extends Controller
                     'payload' => [
                         'status' => 'failed',
                         'message' => 'Layanan AI sedang sibuk atau mengalami gangguan sementara saat ini. Silakan coba kembali beberapa saat lagi.',
+                    ],
+                ];
+            }
+
+            if (($stepResult['status'] ?? '') === 'cancelled') {
+                if ($project->status === 'building') {
+                    $generator->cleanupFailedProject($project);
+                }
+
+                return [
+                    'http_status' => 200,
+                    'payload' => [
+                        'status' => 'cancelled',
+                        'message' => $stepResult['message'] ?? 'Proses pembuatan proyek dihentikan oleh Anda.',
                     ],
                 ];
             }
@@ -416,11 +443,17 @@ class ProjectController extends Controller
                     'elapsed' => 0,
                 ]);
 
-                $onHeartbeat = static function () use ($emit, $startedAt): void {
-                    $emit([
-                        'type' => 'heartbeat',
-                        'elapsed' => (int) round(microtime(true) - $startedAt),
-                    ]);
+                $onHeartbeat = static function (bool $probeOnly = false) use ($emit, $startedAt, $project, $generator): bool {
+                    if ($generator->isCancelled($project) || connection_aborted()) {
+                        return false;
+                    }
+                    if (!$probeOnly) {
+                        $emit([
+                            'type' => 'heartbeat',
+                            'elapsed' => (int) round(microtime(true) - $startedAt),
+                        ]);
+                    }
+                    return true;
                 };
 
                 $outcome = $runStep($onHeartbeat);
@@ -448,11 +481,16 @@ class ProjectController extends Controller
             abort(403);
         }
 
+        $generator->requestCancellation($project);
+
         if ($project->status === 'building') {
             $generator->cleanupFailedProject($project);
         }
 
-        return response()->json(['status' => 'aborted']);
+        return response()->json([
+            'status' => 'aborted',
+            'message' => 'Proses pembuatan proyek berhasil dihentikan dan ruang kerja sementara dibersihkan.',
+        ]);
     }
 
     public function destroy(Request $request, Project $project): RedirectResponse

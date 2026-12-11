@@ -4299,4 +4299,143 @@ HTML);
             $project->delete();
         }
     }
+
+    public function test_stop_generate_cancels_ai_execution_cleanly_without_failover_files_or_credit_deduction(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $user->update(['plan' => 'pro', 'ai_credits' => 50000]);
+
+        $savedProviders = AiProvider::all(['id', 'api_key', 'status', 'priority'])->keyBy('id');
+        AiProvider::query()->update(['api_key' => '']);
+
+        $pPrimary = AiProvider::create([
+            'name' => 'deepseek_cancel_test',
+            'model_id' => 'deepseek-v4-pro',
+            'base_url' => 'https://api.deepseek.com/v1',
+            'api_key' => \Illuminate\Support\Facades\Crypt::encryptString('sk-cancel-1'),
+            'priority' => 1,
+            'status' => 'active',
+        ]);
+        $pBackup = AiProvider::create([
+            'name' => 'openai_cancel_backup',
+            'model_id' => 'gpt-6-astra',
+            'base_url' => 'https://api.openai.com/v1',
+            'api_key' => \Illuminate\Support\Facades\Crypt::encryptString('sk-cancel-2'),
+            'priority' => 2,
+            'status' => 'active',
+        ]);
+
+        $sub = 'tcancel' . substr(uniqid(), -5);
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Proyek Uji Stop Generate',
+            'subdomain' => $sub,
+            'description' => 'Memastikan tombol Stop Generate menghentikan AI dan membersihkan workspace.',
+            'tech_stack' => 'laravel',
+            'storage_path' => config('ai_agent.workspaces_root') . '/' . $sub,
+            'status' => 'building',
+        ]);
+
+        try {
+            $generator = app(\App\Services\Ai\ProjectGeneratorService::class);
+            $generator->prepareWorkspace($project);
+
+            $providerHitUrls = [];
+            \Illuminate\Support\Facades\Http::fake(function (\Illuminate\Http\Client\Request $request) use (&$providerHitUrls, $generator, $project) {
+                $providerHitUrls[] = $request->url();
+
+                // Simulasikan pengguna menekan tombol Stop Generate saat AI sedang memproses request pertama
+                $generator->requestCancellation($project);
+
+                // Walau AI sempat mengembalikan tool call, sistem WAJIB berhenti tanpa menulis berkas atau memotong kredit
+                return \Illuminate\Support\Facades\Http::response([
+                    'choices' => [[
+                        'message' => [
+                            'role' => 'assistant',
+                            'content' => '',
+                            'tool_calls' => [[
+                                'id' => 'call_stop_1',
+                                'type' => 'function',
+                                'function' => [
+                                    'name' => 'write_file',
+                                    'arguments' => json_encode(['relative_path' => 'public/index.php', 'content' => '<h1>Tidak Boleh Terbentuk</h1>']),
+                                ],
+                            ]],
+                        ],
+                        'finish_reason' => 'tool_calls',
+                    ]],
+                    'usage' => ['total_tokens' => 5000],
+                ], 200);
+            });
+
+            $stepResult = $generator->runGenerationStep($project);
+            $this->assertSame('cancelled', $stepResult['status'] ?? null);
+            $this->assertCount(1, $providerHitUrls);
+            $this->assertFileDoesNotExist($project->absolute_storage_path . '/public/index.php');
+
+            // Kredit user tidak boleh terpotong sedikit pun
+            $user->refresh();
+            $this->assertEquals(50000, (int) $user->ai_credits);
+
+            // Uji pula skenario abort-build HTTP saat user menekan Stop Generate di UI
+            \Illuminate\Support\Facades\Cache::forget(\App\Services\Ai\ProjectGeneratorService::cancelCacheKey((int) $project->id));
+            if (\Illuminate\Support\Facades\File::exists($project->absolute_storage_path . '/.generation_cancelled')) {
+                \Illuminate\Support\Facades\File::delete($project->absolute_storage_path . '/.generation_cancelled');
+            }
+
+            $abortResp = $this->actingAs($user)->deleteJson("/projects/{$project->id}/abort-build");
+            $abortResp->assertStatus(200);
+            $abortResp->assertJsonPath('status', 'aborted');
+
+            $this->assertNull(Project::find($project->id));
+            $this->assertDirectoryDoesNotExist($project->absolute_storage_path);
+            $this->assertTrue($generator->isCancelled($project));
+
+            // Jika worker PHP yang tertinggal masih menjalankan putaran setelah abort-build, langsung berhenti dan tidak membuat ulang folder
+            $lateStep = $generator->runGenerationStep($project);
+            $this->assertSame('cancelled', $lateStep['status'] ?? null);
+            $this->assertDirectoryDoesNotExist($project->absolute_storage_path);
+
+            // Uji router berhenti seketika (tidak failover ke provider cadangan) saat heartbeat memberi sinyal batal
+            $routerCalls = [];
+            \Illuminate\Support\Facades\Http::fake(function (\Illuminate\Http\Client\Request $request) use (&$routerCalls) {
+                $routerCalls[] = $request->url();
+                return \Illuminate\Support\Facades\Http::response(['error' => ['message' => 'Busy']], 503);
+            });
+
+            $router = new \App\Services\Ai\MultiAiRouterService();
+            $cancelledThrown = false;
+            try {
+                $router->chatWithFailover(
+                    [['role' => 'user', 'content' => 'Halo']],
+                    [],
+                    '',
+                    [],
+                    [],
+                    fn () => false
+                );
+            } catch (\Throwable $ex) {
+                $cancelledThrown = $ex->getMessage() === \App\Services\Ai\MultiAiRouterService::CANCELLED_EXCEPTION_MESSAGE;
+            }
+            $this->assertTrue($cancelledThrown);
+            $this->assertCount(0, $routerCalls);
+        } finally {
+            \Illuminate\Support\Facades\Cache::forget(\App\Services\Ai\ProjectGeneratorService::cancelCacheKey((int) $project->id));
+            if (\Illuminate\Support\Facades\File::exists($project->absolute_storage_path)) {
+                \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            }
+            if ($project->exists) {
+                $project->delete();
+            }
+            $pPrimary->delete();
+            $pBackup->delete();
+            foreach ($savedProviders as $id => $orig) {
+                AiProvider::where('id', $id)->update([
+                    'api_key' => $orig->getRawOriginal('api_key'),
+                    'status' => $orig->status,
+                    'priority' => $orig->priority,
+                ]);
+            }
+        }
+    }
 }

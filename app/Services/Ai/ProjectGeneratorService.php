@@ -6,11 +6,13 @@ use App\Models\Project;
 use App\Models\ProjectMessage;
 use App\Services\Hosting\WorkspacePhpRunner;
 use Exception;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Log;
 
 class ProjectGeneratorService
 {
+    private const CANCEL_FILENAME = '.generation_cancelled';
     private const STATE_FILENAME = '.generation_state.json';
     private const MAX_ROUNDS_PER_MODEL = 15;
     private const MAX_MODEL_FAILOVERS = 3;
@@ -31,6 +33,10 @@ class ProjectGeneratorService
 
         $storageDir = $project->absolute_storage_path;
         File::ensureDirectoryExists($storageDir);
+        Cache::forget(self::cancelCacheKey((int) $project->id));
+        if (File::exists("{$storageDir}/" . self::CANCEL_FILENAME)) {
+            File::delete("{$storageDir}/" . self::CANCEL_FILENAME);
+        }
         app(WorkspacePhpRunner::class)->ensureWorkspaceEnvironment($project);
 
         $designHelper = app(DesignSystemHelper::class);
@@ -100,9 +106,43 @@ class ProjectGeneratorService
         return $state;
     }
 
+    public static function cancelCacheKey(int $projectId): string
+    {
+        return "project_gen_cancelled_{$projectId}";
+    }
+
+    public function requestCancellation(Project $project): void
+    {
+        Cache::put(self::cancelCacheKey((int) $project->id), true, now()->addMinutes(15));
+        $cancelMarker = $project->absolute_storage_path . '/' . self::CANCEL_FILENAME;
+        if (File::exists(dirname($cancelMarker))) {
+            File::put($cancelMarker, (string) time());
+        }
+    }
+
+    public function isCancelled(Project $project): bool
+    {
+        if (Cache::get(self::cancelCacheKey((int) $project->id)) === true) {
+            return true;
+        }
+        $cancelMarker = $project->absolute_storage_path . '/' . self::CANCEL_FILENAME;
+        if (File::exists($cancelMarker)) {
+            return true;
+        }
+        return !Project::whereKey($project->id)->exists();
+    }
+
+    private function cancelledResult(): array
+    {
+        return [
+            'status' => 'cancelled',
+            'message' => 'Proses pembuatan proyek dihentikan oleh Anda. Ruang kerja sementara telah dibersihkan.',
+        ];
+    }
+
     /**
      * Menjalankan tepat 1 putaran generasi AI (anti-timeout Cloudflare 524 & LiteSpeed di cPanel tanpa terminal).
-     * Mengembalikan status: 'in_progress' | 'completed' | 'failed'.
+     * Mengembalikan status: 'in_progress' | 'completed' | 'failed' | 'cancelled'.
      */
     public function runGenerationStep(Project $project, ?callable $onHeartbeat = null): array
     {
@@ -110,10 +150,31 @@ class ProjectGeneratorService
         @ini_set('max_execution_time', '0');
         @ini_set('memory_limit', '512M');
 
+        if ($this->isCancelled($project)) {
+            $this->deleteState($project);
+            return $this->cancelledResult();
+        }
+
         $state = $this->loadState($project);
         if ($state === null) {
+            if ($this->isCancelled($project)) {
+                return $this->cancelledResult();
+            }
             $state = $this->prepareWorkspace($project);
         }
+
+        $heartbeatWithCancel = function (bool $probeOnly = false) use ($project, $onHeartbeat): bool {
+            if ($this->isCancelled($project)) {
+                return false;
+            }
+            if ($onHeartbeat !== null) {
+                $res = $onHeartbeat($probeOnly);
+                if ($res === false) {
+                    return false;
+                }
+            }
+            return true;
+        };
 
         $storageDir = $project->absolute_storage_path;
         $stack = (string) ($state['stack'] ?: ($project->tech_stack ?: 'laravel'));
@@ -139,18 +200,27 @@ class ProjectGeneratorService
                     $excludedModels,
                     isset($state['current_provider_id']) ? (int) $state['current_provider_id'] : null,
                     ($state['current_model_used'] ?? '') !== '' ? (string) $state['current_model_used'] : null,
-                    $onHeartbeat
+                    $heartbeatWithCancel
                 );
             } else {
                 $designAttachments = ($round === 0)
                     ? app(DesignSystemHelper::class)->resolveDesignVisionAttachments($project)
                     : [];
 
-                $currentResponse = (empty($designAttachments) && empty($excludedModels) && $onHeartbeat === null)
-                    ? $this->aiRouter->chatWithFailover($convHistory, $tools, $systemPrompt)
-                    : $this->aiRouter->chatWithFailover($convHistory, $tools, $systemPrompt, $designAttachments, $excludedModels, $onHeartbeat);
+                $currentResponse = $this->aiRouter->chatWithFailover(
+                    $convHistory,
+                    $tools,
+                    $systemPrompt,
+                    $designAttachments,
+                    $excludedModels,
+                    $heartbeatWithCancel
+                );
             }
         } catch (\Throwable $callErr) {
+            if ($callErr->getMessage() === MultiAiRouterService::CANCELLED_EXCEPTION_MESSAGE || $this->isCancelled($project)) {
+                $this->deleteState($project);
+                return $this->cancelledResult();
+            }
             // Jika putaran awal (round === 0) langsung lempar exception dari chatWithFailover,
             // berarti seluruh provider sudah dicoba oleh MultiAiRouterService — hentikan langsung tanpa loop kosong.
             if ($round === 0 && empty($pendingToolCalls)) {
@@ -173,6 +243,12 @@ class ProjectGeneratorService
             ]);
 
             return $this->advanceModelFailoverOrFail($project, $state, $callErr->getMessage());
+        }
+
+        // Batalkan segera bila pengguna menghentikan generasi saat AI sedang merespons
+        if ($this->isCancelled($project)) {
+            $this->deleteState($project);
+            return $this->cancelledResult();
         }
 
         // Catat info provider & token dari respons AI
@@ -202,6 +278,10 @@ class ProjectGeneratorService
         // 1. Eksekusi seluruh tool_calls secara presisi
         if (!empty($toolCalls) && is_array($toolCalls)) {
             foreach ($toolCalls as $call) {
+                if ($this->isCancelled($project)) {
+                    $this->deleteState($project);
+                    return $this->cancelledResult();
+                }
                 $fnName = $call['function']['name'] ?? '';
                 $rawArgs = $call['function']['arguments'] ?? '{}';
                 $jsonDecodeFailed = false;
@@ -447,6 +527,10 @@ class ProjectGeneratorService
                     'provider_used' => $res['provider_used'] ?? '',
                 ];
             }
+            if (($res['status'] ?? '') === 'cancelled' || $this->isCancelled($project)) {
+                $this->deleteState($project);
+                throw new Exception($res['message'] ?? 'Proses generasi dihentikan oleh pengguna.');
+            }
             if (($res['status'] ?? '') === 'failed') {
                 throw new Exception($res['message'] ?? 'Layanan AI sedang sibuk atau mengalami gangguan sementara saat membangun website Anda. Silakan coba kembali beberapa saat lagi.');
             }
@@ -472,6 +556,11 @@ class ProjectGeneratorService
 
     private function advanceModelFailoverOrFail(Project $project, array $state, ?string $reason = null): array
     {
+        if ($this->isCancelled($project)) {
+            $this->deleteState($project);
+            return $this->cancelledResult();
+        }
+
         $currentProviderId = $state['current_provider_id'] ?? null;
         $currentModelUsed = (string) ($state['current_model_used'] ?? '');
         $excludedModels = (array) ($state['excluded_models'] ?? []);
@@ -531,6 +620,11 @@ class ProjectGeneratorService
 
     private function finalizeProject(Project $project, array $state): array
     {
+        if ($this->isCancelled($project)) {
+            $this->deleteState($project);
+            return $this->cancelledResult();
+        }
+
         $this->deleteState($project);
 
         $stack = (string) ($state['stack'] ?: ($project->tech_stack ?: 'laravel'));

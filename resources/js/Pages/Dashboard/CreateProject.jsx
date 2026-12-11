@@ -27,6 +27,7 @@ import {
     ExternalLink,
     Video,
     Film,
+    Square,
 } from 'lucide-react';
 
 const isVideoUrl = (url = '') => {
@@ -64,9 +65,14 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
 
     // Step 4: Generation State & Progress Telemetry
     const [isGenerating, setIsGenerating] = useState(false);
+    const [isStopping, setIsStopping] = useState(false);
     const [generationProgress, setGenerationProgress] = useState(0);
     const [currentTaskLabel, setCurrentTaskLabel] = useState('');
     const [errorMsg, setErrorMsg] = useState(null);
+    const [cancelNotice, setCancelNotice] = useState(null);
+    const stopRequestedRef = useRef(false);
+    const activeAbortControllerRef = useRef(null);
+    const abortUrlRef = useRef(null);
 
     const getCsrfToken = () => {
         return document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
@@ -168,7 +174,7 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
     };
 
     // Pembaca stream NDJSON untuk satu putaran generasi AI (anti-timeout Cloudflare 524)
-    const executeGenerationStepStream = async (stepUrl, onFrame) => {
+    const executeGenerationStepStream = async (stepUrl, onFrame, signal = undefined) => {
         const res = await fetch(stepUrl, {
             method: 'POST',
             headers: {
@@ -178,6 +184,7 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
                 'Accept': 'application/x-ndjson, application/json',
             },
             credentials: 'same-origin',
+            signal,
         });
 
         const contentType = (res.headers.get('content-type') || '').toLowerCase();
@@ -248,10 +255,44 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
         return finalResult || { httpStatus: res.status, data: null };
     };
 
+    // Menghentikan generasi AI secara langsung di sisi klien & server
+    const handleStopGeneration = async () => {
+        if (!isGenerating || isStopping) return;
+        stopRequestedRef.current = true;
+        setIsStopping(true);
+        setCurrentTaskLabel('Menghentikan proses AI dan membersihkan ruang kerja sementara...');
+
+        if (activeAbortControllerRef.current) {
+            try {
+                activeAbortControllerRef.current.abort();
+            } catch {}
+        }
+
+        const pendingAbortUrl = abortUrlRef.current;
+        if (pendingAbortUrl) {
+            abortUrlRef.current = null;
+            try {
+                await fetch(pendingAbortUrl, {
+                    method: 'DELETE',
+                    headers: {
+                        'X-CSRF-TOKEN': getCsrfToken(),
+                        'X-Requested-With': 'XMLHttpRequest',
+                        'Accept': 'application/json',
+                    },
+                    credentials: 'same-origin',
+                });
+            } catch {}
+        }
+    };
+
     // Eksekusi Pembangkitan AI Satu Klik (Bertahap + Streaming Heartbeat, Anti-Timeout cPanel & Cloudflare)
     const handleStartGeneration = async () => {
+        stopRequestedRef.current = false;
+        abortUrlRef.current = null;
+        setIsStopping(false);
         setIsGenerating(true);
         setErrorMsg(null);
+        setCancelNotice(null);
         setGenerationProgress(8);
         setCurrentTaskLabel('Menginisialisasi ruang kerja dan membaca seluruh dokumen PRD...');
 
@@ -293,6 +334,8 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
 
         try {
             // Tahap 1: Inisialisasi proyek & unggah PRD (< 1 detik)
+            const initController = new AbortController();
+            activeAbortControllerRef.current = initController;
             const initRes = await axios.post('/projects', formData, {
                 headers: {
                     'Content-Type': 'multipart/form-data',
@@ -303,7 +346,9 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
                 },
                 withCredentials: true,
                 timeout: 0,
+                signal: initController.signal,
             });
+            activeAbortControllerRef.current = null;
 
             // Jika server langsung mengembalikan hasil sinkron (kompatibilitas)
             if (initRes.data?.status === 'success') {
@@ -323,6 +368,32 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
 
             const stepUrl = initRes.data?.step_url;
             abortUrl = initRes.data?.abort_url || null;
+            abortUrlRef.current = abortUrl;
+
+            if (stopRequestedRef.current) {
+                if (abortUrlRef.current) {
+                    const pendingAbortUrl = abortUrlRef.current;
+                    abortUrlRef.current = null;
+                    try {
+                        await fetch(pendingAbortUrl, {
+                            method: 'DELETE',
+                            headers: {
+                                'X-CSRF-TOKEN': getCsrfToken(),
+                                'X-Requested-With': 'XMLHttpRequest',
+                                'Accept': 'application/json',
+                            },
+                            credentials: 'same-origin',
+                        });
+                    } catch {}
+                }
+                setIsGenerating(false);
+                setIsStopping(false);
+                setGenerationProgress(0);
+                setCurrentTaskLabel('');
+                setCancelNotice('Pembuatan proyek oleh AI dihentikan oleh Anda. Ruang kerja sementara sudah dibersihkan dan tidak ada kredit AI yang terpotong.');
+                return;
+            }
+
             if (!stepUrl) {
                 throw new Error('Server tidak mengembalikan alamat langkah generasi AI.');
             }
@@ -337,20 +408,34 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
             const maxSafetySteps = 60;
 
             while (stepIndex < maxSafetySteps) {
+                if (stopRequestedRef.current) {
+                    throw Object.assign(new Error('Generation stopped by user'), { name: 'AbortError' });
+                }
+
                 stepIndex++;
                 let stepOutcome = null;
                 let transientRetries = 0;
 
                 while (transientRetries <= 2) {
+                    if (stopRequestedRef.current) {
+                        throw Object.assign(new Error('Generation stopped by user'), { name: 'AbortError' });
+                    }
                     try {
+                        const stepController = new AbortController();
+                        activeAbortControllerRef.current = stepController;
                         stepOutcome = await executeGenerationStepStream(stepUrl, (frame) => {
-                            if (frame.type === 'heartbeat' && typeof frame.elapsed === 'number') {
+                            if (frame.type === 'heartbeat' && typeof frame.elapsed === 'number' && !stopRequestedRef.current) {
                                 setCurrentTaskLabel(`${currentBaseLabel} (${frame.elapsed} detik)`);
                             }
-                        });
+                        }, stepController.signal);
+                        activeAbortControllerRef.current = null;
 
                         if (stepOutcome?.data) {
                             break;
+                        }
+
+                        if (stopRequestedRef.current) {
+                            throw Object.assign(new Error('Generation stopped by user'), { name: 'AbortError' });
                         }
 
                         // Jika respons kosong / putus jaringan sesaat (mis. 502/524), coba ulang putaran dari state tersimpan
@@ -360,6 +445,10 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
                             await new Promise((r) => setTimeout(r, 1500));
                         }
                     } catch (streamErr) {
+                        activeAbortControllerRef.current = null;
+                        if (stopRequestedRef.current || streamErr?.name === 'AbortError') {
+                            throw streamErr;
+                        }
                         transientRetries++;
                         if (transientRetries > 2) {
                             throw streamErr;
@@ -374,6 +463,17 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
                     throw new Error('Koneksi ke server terputus saat AI sedang membangun aplikasi. Silakan coba kembali.');
                 }
 
+                if (stepData.status === 'cancelled') {
+                    abortUrl = null;
+                    abortUrlRef.current = null;
+                    setIsGenerating(false);
+                    setIsStopping(false);
+                    setGenerationProgress(0);
+                    setCurrentTaskLabel('');
+                    setCancelNotice(stepData.message || 'Pembuatan proyek oleh AI dihentikan oleh Anda. Ruang kerja sementara sudah dibersihkan.');
+                    return;
+                }
+
                 if (stepData.status === 'completed') {
                     completedData = stepData;
                     break;
@@ -381,7 +481,9 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
 
                 if (stepData.status === 'failed' || stepData.status === 'error') {
                     abortUrl = null; // Sudah dibersihkan oleh backend
+                    abortUrlRef.current = null;
                     setIsGenerating(false);
+                    setIsStopping(false);
                     setErrorMsg(stepData.message || 'Layanan AI sedang sibuk atau mengalami gangguan sementara saat ini. Silakan coba kembali beberapa saat lagi.');
                     return;
                 }
@@ -400,6 +502,7 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
             }
 
             abortUrl = null;
+            abortUrlRef.current = null;
             setGenerationProgress(100);
             setCurrentTaskLabel('Aplikasi web berhasil direkayasa penuh oleh AI! Mengalihkan ke studio ruang kerja...');
 
@@ -412,10 +515,14 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
                 }
             }, 900);
         } catch (err) {
-            // Bersihkan proyek berstatus building jika gagal di sisi klien
-            if (abortUrl) {
+            activeAbortControllerRef.current = null;
+
+            // Bersihkan proyek berstatus building jika gagal/dibatalkan di sisi klien
+            const pendingAbortUrl = abortUrlRef.current || abortUrl;
+            if (pendingAbortUrl) {
+                abortUrlRef.current = null;
                 try {
-                    await fetch(abortUrl, {
+                    await fetch(pendingAbortUrl, {
                         method: 'DELETE',
                         headers: {
                             'X-CSRF-TOKEN': getCsrfToken(),
@@ -428,6 +535,14 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
             }
 
             setIsGenerating(false);
+            setIsStopping(false);
+
+            if (stopRequestedRef.current || err?.name === 'AbortError' || axios.isCancel?.(err)) {
+                setGenerationProgress(0);
+                setCurrentTaskLabel('');
+                setCancelNotice('Pembuatan proyek oleh AI dihentikan oleh Anda. Ruang kerja sementara sudah dibersihkan dan tidak ada kredit AI yang terpotong.');
+                return;
+            }
 
             let msg = '';
             if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -572,6 +687,13 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
                     <div className="p-4 rounded-[12px] bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center space-x-2 shadow-soft">
                         <AlertCircle className="w-4 h-4 text-rose-600 flex-shrink-0" />
                         <span>{errorMsg}</span>
+                    </div>
+                )}
+
+                {cancelNotice && (
+                    <div className="p-4 rounded-[12px] bg-amber-50 border border-amber-200 text-amber-900 text-xs font-semibold flex items-center space-x-2 shadow-soft">
+                        <AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0" />
+                        <span>{cancelNotice}</span>
                     </div>
                 )}
 
@@ -1276,7 +1398,7 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
                             </div>
                         )}
 
-                        <div className="pt-4 flex items-center justify-between border-t border-slate-100">
+                        <div className="pt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100">
                             <button
                                 type="button"
                                 disabled={isGenerating}
@@ -1286,24 +1408,32 @@ export default function CreateProject({ templates = [], baseDomain = '', userCre
                                 <ArrowLeft className="w-4 h-4" />
                                 <span>Sebelumnya</span>
                             </button>
-                            <button
-                                type="button"
-                                disabled={isGenerating}
-                                onClick={handleStartGeneration}
-                                className="inline-flex items-center space-x-2.5 px-8 py-3.5 rounded-button bg-honk-blue text-white hover:bg-blue-600 font-extrabold text-xs uppercase tracking-wider transition shadow-elevated disabled:opacity-50 hover:scale-[1.02]"
-                            >
-                                {isGenerating ? (
-                                    <>
+                            {isGenerating ? (
+                                <div className="flex flex-wrap items-center gap-3">
+                                    <div className="inline-flex items-center space-x-2 px-5 py-3 rounded-button bg-blue-100 text-honk-blue font-extrabold text-xs uppercase tracking-wider">
                                         <Loader2 className="w-4 h-4 animate-spin" />
-                                        <span>Sedang Merekasaya Aplikasi...</span>
-                                    </>
-                                ) : (
-                                    <>
-                                        <Sparkles className="w-4 h-4 text-honk-yellow" />
-                                        <span>Mulai Rekayasa AI Sekarang (1 Klik Jadi)</span>
-                                    </>
-                                )}
-                            </button>
+                                        <span>{isStopping ? 'Menghentikan AI...' : 'Sedang Merekasaya Aplikasi...'}</span>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        disabled={isStopping}
+                                        onClick={handleStopGeneration}
+                                        className="inline-flex items-center space-x-2 px-6 py-3 rounded-button bg-rose-600 text-white hover:bg-rose-700 font-extrabold text-xs uppercase tracking-wider transition shadow-elevated disabled:opacity-60"
+                                    >
+                                        <Square className="w-3.5 h-3.5 fill-current" />
+                                        <span>{isStopping ? 'Menghentikan...' : 'Stop Generate'}</span>
+                                    </button>
+                                </div>
+                            ) : (
+                                <button
+                                    type="button"
+                                    onClick={handleStartGeneration}
+                                    className="inline-flex items-center space-x-2.5 px-8 py-3.5 rounded-button bg-honk-blue text-white hover:bg-blue-600 font-extrabold text-xs uppercase tracking-wider transition shadow-elevated hover:scale-[1.02]"
+                                >
+                                    <Sparkles className="w-4 h-4 text-honk-yellow" />
+                                    <span>Mulai Rekayasa AI Sekarang (1 Klik Jadi)</span>
+                                </button>
+                            )}
                         </div>
                     </div>
                 )}
