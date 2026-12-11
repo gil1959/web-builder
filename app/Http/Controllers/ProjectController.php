@@ -424,7 +424,7 @@ class ProjectController extends Controller
         };
 
         if ($request->header('X-Stream-Progress') === '1') {
-            return response()->stream(function () use ($runStep, $project) {
+            return response()->stream(function () use ($runStep, $project, $generator) {
                 @ini_set('output_buffering', 'off');
                 @ini_set('zlib.output_compression', '0');
 
