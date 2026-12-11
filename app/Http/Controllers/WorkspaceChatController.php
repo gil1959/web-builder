@@ -376,7 +376,7 @@ class WorkspaceChatController extends Controller
                     $toolResultsThisRound[] = $entry;
 
                     $cleanCall = $call;
-                    unset($cleanCall['_gemini_part']);
+                    unset($cleanCall['_gemini_part'], $cleanCall['_gemini_model_parts'], $cleanCall['_reasoning_content'], $cleanCall['_assistant_content']);
                     $allToolCalls[] = $cleanCall;
                 }
 
@@ -390,6 +390,10 @@ class WorkspaceChatController extends Controller
                         $continuationHistory[] = [
                             'role' => 'assistant',
                             'content' => 'Berkas yang sudah dimodifikasi pada putaran sebelumnya: ' . implode(', ', array_unique($writtenFilesInChat)) . '.',
+                        ];
+                        $continuationHistory[] = [
+                            'role' => 'user',
+                            'content' => 'Lanjutkan menyelesaikan pemanggilan tool dan perbaikan yang masih diperlukan sampai seluruh permintaan selesai tanpa error PHP.',
                         ];
                     }
 
@@ -405,6 +409,13 @@ class WorkspaceChatController extends Controller
                         $preferredModel,
                         $onHeartbeat
                     );
+
+                    if (!empty($continuationResponse['provider_id'])) {
+                        $preferredProviderId = (int) $continuationResponse['provider_id'];
+                    }
+                    if (!empty($continuationResponse['model_used'])) {
+                        $preferredModel = (string) $continuationResponse['model_used'];
+                    }
 
                     $tokensUsed += $continuationResponse['usage']['total_tokens'] ?? 0;
                     $continuationContent = trim($continuationResponse['message']['content'] ?? '');

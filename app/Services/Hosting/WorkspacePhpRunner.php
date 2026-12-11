@@ -236,7 +236,26 @@ PHP;
             ];
         }
 
-        // 4. Jalankan smoke-test eksekusi jika tidak berisiko bentrok deklarasi ulang fungsi/kelas (termasuk dari berkas yang di-require)
+        // 4. Deteksi statis pemanggilan fungsi global yang tidak pernah didefinisikan di berkas maupun berkas require-nya
+        //    (Penting karena validasi lintas-berkas dalam proses PHP yang sama bisa melewati runtime smoke test)
+        $undefinedCallError = $this->findUndefinedWorkspaceFunctionCall($code, $fullPath, $normalizedRel, $tokens);
+        if ($undefinedCallError !== null) {
+            return [
+                'ok' => false,
+                'error' => $undefinedCallError,
+            ];
+        }
+
+        // 5. Deteksi deklarasi ulang fungsi bawaan engine PHP yang pasti fatal saat dijalankan di server mana pun
+        $internalCollision = $this->findInternalFunctionRedeclaration($inspection['functions']);
+        if ($internalCollision !== null) {
+            return [
+                'ok' => false,
+                'error' => "Berkas {$normalizedRel} mendeklarasikan ulang fungsi bawaan PHP `{$internalCollision}()` tanpa nama unik. Ganti nama fungsi tersebut.",
+            ];
+        }
+
+        // 6. Jalankan smoke-test eksekusi jika tidak berisiko bentrok deklarasi ulang fungsi/kelas (termasuk dari berkas yang di-require)
         if ($this->hasTransitiveSymbolCollision($code, $fullPath, $inspection)) {
             return ['ok' => true, 'error' => null, 'output' => $code];
         }
@@ -598,9 +617,12 @@ PHP;
             try {
                 $childTokens = token_get_all($childCode, TOKEN_PARSE);
                 $childInspection = $this->inspectTokens($childTokens);
-                if ($this->hasSymbolCollision($childInspection['functions'], $childInspection['classes'])) {
-                    // Bila dipanggil tanpa _once atau belum masuk includedSet, berisiko fatal redeclare
-                    if (!$isOnce || !isset($includedSet[$normCand])) {
+                if ($this->hasSymbolCollision($childInspection['functions'], $childInspection['classes']) || isset($includedSet[$normCand])) {
+                    // Bila sudah pernah dimuat di proses ini atau berisiko bentrok simbol, hindari re-require/stale require_once di smoke-test
+                    if (!$isOnce || isset($includedSet[$normCand])) {
+                        return true;
+                    }
+                    if ($this->hasSymbolCollision($childInspection['functions'], $childInspection['classes'])) {
                         return true;
                     }
                 }
@@ -614,6 +636,279 @@ PHP;
         }
 
         return false;
+    }
+
+    /**
+     * @param  array<int, array{0:int,1:string,2:int}|string>  $tokens
+     */
+    private function findUndefinedWorkspaceFunctionCall(string $code, string $fullPath, string $normalizedRel, array $tokens): ?string
+    {
+        $definedFunctions = $this->collectDefinedFunctionsRecursively($code, $fullPath, $tokens);
+        $internalFunctions = array_flip(array_map('strtolower', get_defined_functions()['internal'] ?? []));
+
+        // Kecualikan fungsi yang memang dicek keberadaannya dengan function_exists('...')
+        $guardedByExists = [];
+        if (preg_match_all('/function_exists\s*\(\s*[\'"]([a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff\\\\]*)[\'"]\s*\)/i', $code, $guardMatches)) {
+            foreach ($guardMatches[1] as $gName) {
+                $guardedByExists[strtolower(ltrim($gName, '\\'))] = true;
+            }
+        }
+
+        // Kecualikan simbol yang diimpor lewat `use function ...;`
+        $importedFunctions = [];
+        if (preg_match_all('/\buse\s+function\s+([^;]+);/i', $code, $useMatches)) {
+            foreach ($useMatches[1] as $clause) {
+                foreach (explode(',', $clause) as $item) {
+                    $part = trim($item);
+                    if (preg_match('/\bas\s+([a-zA-Z_\x80-\xff][a-zA-Z0-9_\x80-\xff]*)$/i', $part, $am)) {
+                        $importedFunctions[strtolower($am[1])] = true;
+                    } else {
+                        $segs = explode('\\', $part);
+                        $importedFunctions[strtolower(end($segs))] = true;
+                    }
+                }
+            }
+        }
+
+        $count = count($tokens);
+        $skipPrevTypes = [
+            T_FUNCTION,
+            T_NEW,
+            T_OBJECT_OPERATOR,
+            T_NULLSAFE_OBJECT_OPERATOR,
+            T_DOUBLE_COLON,
+            T_CONST,
+            T_CLASS,
+            T_INTERFACE,
+            T_TRAIT,
+            T_ENUM,
+            T_NAMESPACE,
+            T_USE,
+            T_EXTENDS,
+            T_IMPLEMENTS,
+            T_INSTANCEOF,
+            T_GOTO,
+            defined('T_ATTRIBUTE') ? T_ATTRIBUTE : -999,
+        ];
+
+        for ($i = 0; $i < $count; $i++) {
+            $tok = $tokens[$i];
+            if (!is_array($tok)) {
+                continue;
+            }
+
+            $type = $tok[0];
+            $rawName = $tok[1];
+            $line = (int) ($tok[2] ?? 0);
+
+            if ($type === T_STRING) {
+                $prevType = $this->prevSignificantTokenType($tokens, $i - 1);
+                if ($prevType !== null && in_array($prevType, $skipPrevTypes, true)) {
+                    continue;
+                }
+                if ($this->nextSignificantTokenText($tokens, $i + 1, $count) !== '(') {
+                    continue;
+                }
+                $fnLower = strtolower($rawName);
+            } elseif (defined('T_NAME_FULLY_QUALIFIED') && $type === T_NAME_FULLY_QUALIFIED) {
+                $trimmed = ltrim($rawName, '\\');
+                if (str_contains($trimmed, '\\') || $this->nextSignificantTokenText($tokens, $i + 1, $count) !== '(') {
+                    continue;
+                }
+                $fnLower = strtolower($trimmed);
+                $rawName = $trimmed;
+            } else {
+                continue;
+            }
+
+            if (in_array($fnLower, ['self', 'parent', 'static', 'true', 'false', 'null'], true)) {
+                continue;
+            }
+
+            if (
+                isset($internalFunctions[$fnLower])
+                || isset($definedFunctions[$fnLower])
+                || isset($guardedByExists[$fnLower])
+                || isset($importedFunctions[$fnLower])
+            ) {
+                continue;
+            }
+
+            return "Error di {$normalizedRel} baris {$line}: Call to undefined function {$rawName}(). Pastikan fungsi `{$rawName}()` benar-benar didefinisikan di {$normalizedRel} atau berkas yang di-require (misal `includes/db.php`).";
+        }
+
+        return null;
+    }
+
+    /**
+     * @param  array<int, array{0:int,1:string,2:int}|string>  $tokens
+     * @return array<string, bool>
+     */
+    private function collectDefinedFunctionsRecursively(
+        string $code,
+        string $fullPath,
+        array $tokens,
+        array &$visited = [],
+        int $depth = 0
+    ): array {
+        $normPath = strtolower(str_replace('\\', '/', realpath($fullPath) ?: $fullPath));
+        if (isset($visited[$normPath]) || $depth > 4) {
+            return [];
+        }
+        $visited[$normPath] = true;
+
+        $defined = [];
+        foreach ($this->extractGlobalFunctionDeclarations($tokens) as $fn) {
+            $defined[strtolower($fn)] = true;
+        }
+
+        foreach ($this->extractLocalRequireTargets($code, dirname($fullPath)) as $targetPath) {
+            $childCode = (string) File::get($targetPath);
+            try {
+                $childTokens = token_get_all($childCode, TOKEN_PARSE);
+                $defined = array_merge(
+                    $defined,
+                    $this->collectDefinedFunctionsRecursively($childCode, $targetPath, $childTokens, $visited, $depth + 1)
+                );
+            } catch (ParseError $e) {
+                continue;
+            }
+        }
+
+        return $defined;
+    }
+
+    /**
+     * Mengambil semua deklarasi fungsi global (termasuk yang dibungkus `if (!function_exists(...))`),
+     * tetapi mengecualikan method di dalam class/interface/trait/enum.
+     *
+     * @param  array<int, array{0:int,1:string,2:int}|string>  $tokens
+     * @return array<int, string>
+     */
+    private function extractGlobalFunctionDeclarations(array $tokens): array
+    {
+        $functions = [];
+        $scopeStack = [];
+        $inClass = 0;
+        $inFunction = 0;
+        $pendingScope = null;
+        $count = count($tokens);
+
+        for ($i = 0; $i < $count; $i++) {
+            $tok = $tokens[$i];
+
+            if (!is_array($tok)) {
+                if ($tok === ';' && $pendingScope !== null) {
+                    $pendingScope = null;
+                } elseif ($tok === '{') {
+                    $pushed = $pendingScope ?? 'block';
+                    $pendingScope = null;
+                    $scopeStack[] = $pushed;
+                    if ($pushed === 'class') {
+                        $inClass++;
+                    } elseif ($pushed === 'function') {
+                        $inFunction++;
+                    }
+                } elseif ($tok === '}') {
+                    $popped = array_pop($scopeStack);
+                    if ($popped === 'class') {
+                        $inClass = max(0, $inClass - 1);
+                    } elseif ($popped === 'function') {
+                        $inFunction = max(0, $inFunction - 1);
+                    }
+                }
+                continue;
+            }
+
+            $type = $tok[0];
+            if ($type === T_CURLY_OPEN || $type === T_DOLLAR_OPEN_CURLY_BRACES) {
+                $scopeStack[] = 'block';
+                continue;
+            }
+
+            if (in_array($type, [T_CLASS, T_INTERFACE, T_TRAIT, T_ENUM], true)) {
+                $prev = $this->prevSignificantTokenType($tokens, $i - 1);
+                if ($prev !== T_DOUBLE_COLON) {
+                    $pendingScope = 'class';
+                }
+                continue;
+            }
+
+            if ($type === T_FUNCTION) {
+                if ($inClass === 0 && $inFunction === 0) {
+                    $name = $this->nextIdentifierToken($tokens, $i + 1, $count);
+                    if ($name !== null) {
+                        $functions[] = $name;
+                    }
+                }
+                $pendingScope = 'function';
+            }
+        }
+
+        return $functions;
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private function extractLocalRequireTargets(string $code, string $baseDir): array
+    {
+        $targets = [];
+        $pattern = '/\b(?:require|include)(?:_once)?\s*\(?\s*(dirname\s*\(\s*__DIR__\s*\)\s*\.\s*|__DIR__\s*\.\s*)?[\'"]([^\'"]+\.php)[\'"]\s*\)?/i';
+        if (!preg_match_all($pattern, $code, $matches, PREG_SET_ORDER)) {
+            return [];
+        }
+
+        foreach ($matches as $m) {
+            $prefixExpr = strtolower(trim((string) ($m[1] ?? '')));
+            $rawTarget = $m[2];
+            $cleaned = ltrim(str_replace('\\', '/', $rawTarget), '/');
+            $root = str_contains($prefixExpr, 'dirname') ? dirname($baseDir) : $baseDir;
+            $candidate = $root . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $cleaned);
+            if (File::exists($candidate) && !is_dir($candidate)) {
+                $targets[] = realpath($candidate) ?: $candidate;
+            }
+        }
+
+        return array_values(array_unique($targets));
+    }
+
+    /**
+     * @param  array<int, array{0:int,1:string,2:int}|string>  $tokens
+     */
+    private function nextSignificantTokenText(array $tokens, int $startIndex, int $count): ?string
+    {
+        for ($j = $startIndex; $j < $count; $j++) {
+            $next = $tokens[$j];
+            if (!is_array($next)) {
+                return $next;
+            }
+            if (in_array($next[0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+                continue;
+            }
+            return $next[1];
+        }
+
+        return null;
+    }
+
+    /**
+     * @param  array<int, array{0:int,1:string,2:int}|string>  $functions
+     */
+    private function findInternalFunctionRedeclaration(array $functions): ?string
+    {
+        if (empty($functions)) {
+            return null;
+        }
+
+        $internalSet = array_flip(array_map('strtolower', get_defined_functions()['internal'] ?? []));
+        foreach ($functions as $fn) {
+            if (isset($internalSet[strtolower($fn)])) {
+                return $fn;
+            }
+        }
+
+        return null;
     }
 
     /**

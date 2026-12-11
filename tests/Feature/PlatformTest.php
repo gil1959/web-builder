@@ -4090,4 +4090,213 @@ HTML;
             $project->delete();
         }
     }
+
+    public function test_deepseek_thinking_mode_preserves_reasoning_content_and_cross_provider_failover_avoids_gemini_thought_signature_400(): void
+    {
+        $savedProviders = AiProvider::all(['id', 'api_key', 'status', 'priority'])->keyBy('id');
+        AiProvider::query()->update(['api_key' => '']);
+
+        $pDeepSeek = AiProvider::create([
+            'name' => 'deepseek_test',
+            'model_id' => 'deepseek-v4-pro',
+            'base_url' => 'https://api.deepseek.com/v1',
+            'api_key' => \Illuminate\Support\Facades\Crypt::encryptString('sk-ds-test'),
+            'priority' => 1,
+            'status' => 'active',
+        ]);
+        $pGemini = AiProvider::create([
+            'name' => 'gemini_test',
+            'model_id' => 'gemini-3.8-flash',
+            'base_url' => 'https://generativelanguage.googleapis.com/v1beta/openai',
+            'api_key' => \Illuminate\Support\Facades\Crypt::encryptString('AIza-test-failover'),
+            'priority' => 2,
+            'status' => 'active',
+        ]);
+
+        try {
+            $deepSeekCallCount = 0;
+            $deepSeekRound2AssistantMsg = null;
+            $geminiFailoverPayload = null;
+
+            \Illuminate\Support\Facades\Http::fake(function (\Illuminate\Http\Client\Request $request) use (
+                &$deepSeekCallCount,
+                &$deepSeekRound2AssistantMsg,
+                &$geminiFailoverPayload
+            ) {
+                if (str_contains($request->url(), 'api.deepseek.com')) {
+                    $deepSeekCallCount++;
+                    if ($deepSeekCallCount === 1) {
+                        return \Illuminate\Support\Facades\Http::response([
+                            'choices' => [[
+                                'message' => [
+                                    'role' => 'assistant',
+                                    'reasoning_content' => 'Berpikir menulis includes/db.php dulu.',
+                                    'content' => '',
+                                    'tool_calls' => [[
+                                        'id' => 'call_ds_1',
+                                        'type' => 'function',
+                                        'function' => [
+                                            'name' => 'write_file',
+                                            'arguments' => json_encode(['relative_path' => 'includes/db.php', 'content' => '<?php']),
+                                        ],
+                                    ]],
+                                ],
+                                'finish_reason' => 'tool_calls',
+                            ]],
+                            'usage' => ['total_tokens' => 120],
+                        ], 200);
+                    }
+
+                    foreach ($request->data()['messages'] ?? [] as $m) {
+                        if (($m['role'] ?? '') === 'assistant' && !empty($m['tool_calls'])) {
+                            $deepSeekRound2AssistantMsg = $m;
+                        }
+                    }
+
+                    return \Illuminate\Support\Facades\Http::response([
+                        'error' => ['message' => 'Service is too busy.'],
+                    ], 503);
+                }
+
+                if (str_contains($request->url(), 'generativelanguage.googleapis.com')) {
+                    $geminiFailoverPayload = $request->data();
+                    return \Illuminate\Support\Facades\Http::response([
+                        'candidates' => [[
+                            'content' => ['parts' => [['text' => 'Failover ke Gemini sukses tanpa error thought_signature.']]],
+                        ]],
+                        'usageMetadata' => ['totalTokenCount' => 90],
+                    ], 200);
+                }
+
+                return \Illuminate\Support\Facades\Http::response(['error' => ['message' => 'Unexpected']], 500);
+            });
+
+            $router = new \App\Services\Ai\MultiAiRouterService();
+            $tools = config('ai_agent.tools_schema');
+
+            $round1 = $router->chatWithFailover(
+                [['role' => 'user', 'content' => 'Buat aplikasi web toko.']],
+                $tools,
+                'System prompt'
+            );
+
+            $pendingCalls = $round1['message']['tool_calls'] ?? [];
+            $this->assertNotEmpty($pendingCalls);
+            $this->assertSame('Berpikir menulis includes/db.php dulu.', $pendingCalls[0]['_reasoning_content'] ?? null);
+
+            $round2 = $router->chatWithToolResults(
+                [['role' => 'user', 'content' => 'Buat aplikasi web toko.']],
+                $tools,
+                'System prompt',
+                $pendingCalls,
+                [['call_id' => 'call_ds_1', 'tool' => 'write_file', 'result' => ['status' => 'success', 'file' => 'includes/db.php']]],
+                [],
+                [],
+                $round1['provider_id'],
+                $round1['model_used']
+            );
+
+            // Verifikasi DeepSeek putaran 2 menerima reasoning_content utuh
+            $this->assertNotNull($deepSeekRound2AssistantMsg);
+            $this->assertSame('Berpikir menulis includes/db.php dulu.', $deepSeekRound2AssistantMsg['reasoning_content'] ?? null);
+
+            // Verifikasi failover ke Gemini tidak mengirim unsigned functionCall, melainkan ringkasan teks user
+            $this->assertNotNull($geminiFailoverPayload);
+            $encodedContents = json_encode($geminiFailoverPayload['contents'] ?? [], JSON_UNESCAPED_SLASHES);
+            $this->assertStringNotContainsString('"functionCall"', $encodedContents);
+            $this->assertStringContainsString('write_file(includes/db.php)', $encodedContents);
+            $this->assertSame('Failover ke Gemini sukses tanpa error thought_signature.', $round2['message']['content'] ?? null);
+        } finally {
+            $pDeepSeek->delete();
+            $pGemini->delete();
+            foreach ($savedProviders as $id => $orig) {
+                AiProvider::where('id', $id)->update([
+                    'api_key' => $orig->getRawOriginal('api_key'),
+                    'status' => $orig->status,
+                    'priority' => $orig->priority,
+                ]);
+            }
+        }
+    }
+
+    public function test_workspace_php_validator_catches_undefined_function_even_when_symbol_collision_skips_smoke_test(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $sub = 'tundef' . substr(uniqid(), -5);
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Test Undefined Helper',
+            'subdomain' => $sub,
+            'description' => 'Uji deteksi Call to undefined function getDatabaseConnection().',
+            'tech_stack' => 'laravel',
+            'storage_path' => config('ai_agent.workspaces_root') . '/' . $sub,
+            'status' => 'building',
+        ]);
+
+        try {
+            $executor = app(\App\Services\Ai\WorkspaceToolExecutor::class);
+            $runner = app(\App\Services\Hosting\WorkspacePhpRunner::class);
+            $helperFn = 'db_conn_missing_' . substr(uniqid(), -5);
+
+            $executor->writeFile($project, 'includes/db.php', "<?php\nif (!function_exists('{$helperFn}')) {\n    function {$helperFn}() { return true; }\n}\n");
+            // Muat includes/db.php sekali agar termasuk get_included_files() (memicu skip smoke test jika pakai `require`)
+            $dbFirstCheck = $runner->validatePhpFile($project, 'includes/db.php');
+            $this->assertTrue($dbFirstCheck['ok']);
+
+            // public/index.php memanggil getDatabaseConnection() yang TIDAK pernah didefinisikan
+            $executor->writeFile($project, 'public/index.php', "<?php\nrequire __DIR__ . '/../includes/db.php';\n\$pdo = getDatabaseConnection();\n?><!doctype html><html><body><main><h1>Test</h1></main></body></html>");
+
+            $badCheck = $runner->validatePhpFile($project, 'public/index.php');
+            $this->assertFalse($badCheck['ok']);
+            $this->assertStringContainsString('Call to undefined function getDatabaseConnection()', (string) ($badCheck['error'] ?? ''));
+
+            // Setelah includes/db.php diperbaiki dan mendefinisikan getDatabaseConnection(), validasi lolos
+            $executor->writeFile($project, 'includes/db.php', "<?php\nif (!function_exists('getDatabaseConnection')) {\n    function getDatabaseConnection() { return new PDO('sqlite::memory:'); }\n}\n");
+            $goodCheck = $runner->validatePhpFile($project, 'public/index.php');
+            $this->assertTrue($goodCheck['ok'], (string) ($goodCheck['error'] ?? ''));
+        } finally {
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+        }
+    }
+
+    public function test_workspace_preview_injects_cfasync_false_on_tailwind_and_inline_scripts(): void
+    {
+        $user = User::where('role', 'user')->first();
+        $sub = 'tcfasync' . substr(uniqid(), -5);
+        $project = Project::create([
+            'user_id' => $user->id,
+            'name' => 'Preview Rocket Loader Guard',
+            'subdomain' => $sub,
+            'description' => 'Pastikan preview HTML studio kebal Rocket Loader.',
+            'tech_stack' => 'laravel',
+            'storage_path' => config('ai_agent.workspaces_root') . '/' . $sub,
+            'status' => 'active',
+        ]);
+
+        try {
+            $pubDir = $project->absolute_storage_path . '/public';
+            \Illuminate\Support\Facades\File::ensureDirectoryExists($pubDir);
+            \Illuminate\Support\Facades\File::put("{$pubDir}/index.html", <<<'HTML'
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config = { theme: {} };</script>
+</head>
+<body><main><h1>LaptopKeren</h1></main></body>
+</html>
+HTML);
+
+            $resp = $this->get("/workspaces/{$sub}");
+            $resp->assertStatus(200);
+            $html = $resp->getContent();
+            $this->assertStringContainsString('<script data-cfasync="false" src="https://cdn.tailwindcss.com"></script>', $html);
+            $this->assertStringContainsString('<script data-cfasync="false">tailwind.config = { theme: {} };</script>', $html);
+        } finally {
+            \Illuminate\Support\Facades\File::deleteDirectory($project->absolute_storage_path);
+            $project->delete();
+        }
+    }
 }

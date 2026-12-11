@@ -235,7 +235,7 @@ class MultiAiRouterService
                                 'provider_id'   => $provider->id,
                                 'provider_used' => $provider->name,
                                 'model_used'    => $currentModel,
-                                'message'       => $data['choices'][0]['message'],
+                                'message'       => $this->attachToolCallMetadata($data['choices'][0]['message']),
                                 'finish_reason' => $data['choices'][0]['finish_reason'] ?? 'stop',
                                 'usage'         => $data['usage'] ?? ['total_tokens' => $totalTokens],
                             ];
@@ -308,9 +308,37 @@ class MultiAiRouterService
 
         $attemptErrors = [];
         $sanitizedPendingCalls = array_map(function ($tc) {
-            unset($tc['_gemini_part']);
+            unset($tc['_gemini_part'], $tc['_gemini_model_parts'], $tc['_reasoning_content'], $tc['_assistant_content']);
             return $tc;
         }, $pendingToolCalls);
+
+        // Ekstrak metadata thinking-mode DeepSeek & thoughtSignature Gemini bila seluruh tool call memilikinya
+        $hasReasoningContent = false;
+        $reasoningContent = '';
+        $assistantContent = null;
+        $geminiModelParts = [];
+        $geminiCallCount = 0;
+
+        foreach ($pendingToolCalls as $idx => $tc) {
+            if (array_key_exists('_reasoning_content', $tc) && $tc['_reasoning_content'] !== null) {
+                $hasReasoningContent = true;
+                if ($reasoningContent === '') {
+                    $reasoningContent = (string) $tc['_reasoning_content'];
+                }
+            }
+            if ($assistantContent === null && array_key_exists('_assistant_content', $tc) && $tc['_assistant_content'] !== null) {
+                $assistantContent = (string) $tc['_assistant_content'];
+            }
+            if ($idx === 0 && !empty($tc['_gemini_model_parts']) && is_array($tc['_gemini_model_parts'])) {
+                $geminiModelParts = $tc['_gemini_model_parts'];
+            }
+            if (!empty($tc['_gemini_part']) && is_array($tc['_gemini_part'])) {
+                $geminiCallCount++;
+            }
+        }
+
+        $hasGeminiNativeParts = !empty($pendingToolCalls)
+            && (!empty($geminiModelParts) || $geminiCallCount === count($pendingToolCalls));
 
         foreach ($providers as $provider) {
             try {
@@ -366,66 +394,86 @@ class MultiAiRouterService
                         }
 
                         if ($isGemini) {
-                            $contents = [];
+                            $buildGeminiContents = function (bool $useNativeFunctionParts) use ($messages, $pendingToolCalls, $toolResults, $geminiModelParts, $sanitizedPendingCalls): array {
+                                $contents = [];
+                                $sysParts = [];
+
+                                foreach ($messages as $msg) {
+                                    $role = $msg['role'] ?? 'user';
+                                    $text = (string) ($msg['content'] ?? '');
+                                    if ($role === 'system') {
+                                        continue;
+                                    }
+                                    $geminiRole = $role === 'user' ? 'user' : 'model';
+                                    $lastIdx = count($contents) - 1;
+                                    if ($lastIdx >= 0 && ($contents[$lastIdx]['role'] ?? '') === $geminiRole) {
+                                        $contents[$lastIdx]['parts'][] = ['text' => $text];
+                                    } else {
+                                        $contents[] = [
+                                            'role' => $geminiRole,
+                                            'parts' => [['text' => $text]],
+                                        ];
+                                    }
+                                }
+
+                                if ($useNativeFunctionParts) {
+                                    $modelParts = $geminiModelParts;
+                                    if (empty($modelParts)) {
+                                        foreach ($pendingToolCalls as $tc) {
+                                            if (!empty($tc['_gemini_part']) && is_array($tc['_gemini_part'])) {
+                                                $modelParts[] = $tc['_gemini_part'];
+                                            }
+                                        }
+                                    }
+                                    if (!empty($modelParts)) {
+                                        $contents[] = ['role' => 'model', 'parts' => $modelParts];
+                                    }
+
+                                    $userToolParts = [];
+                                    foreach ($toolResults as $tr) {
+                                        $userToolParts[] = [
+                                            'functionResponse' => [
+                                                'name' => $tr['tool'],
+                                                'response' => [
+                                                    'name' => $tr['tool'],
+                                                    'content' => $tr['result'],
+                                                ],
+                                            ],
+                                        ];
+                                    }
+                                    if (!empty($userToolParts)) {
+                                        $contents[] = ['role' => 'user', 'parts' => $userToolParts];
+                                    }
+                                } else {
+                                    // Failover lintas-provider: konversi tool call tanpa thoughtSignature menjadi ringkasan teks user
+                                    $summaryText = $this->formatFlattenedToolResultsMessage($sanitizedPendingCalls, $toolResults);
+                                    $lastIdx = count($contents) - 1;
+                                    if ($lastIdx >= 0 && ($contents[$lastIdx]['role'] ?? '') === 'user') {
+                                        $contents[$lastIdx]['parts'][] = ['text' => $summaryText];
+                                    } else {
+                                        $contents[] = [
+                                            'role' => 'user',
+                                            'parts' => [['text' => $summaryText]],
+                                        ];
+                                    }
+                                }
+
+                                return [$contents, $sysParts];
+                            };
+
                             $sysParts = [];
                             if (trim($systemPrompt) !== '') {
                                 $sysParts[] = ['text' => $systemPrompt];
-                            }
-
-                            foreach ($messages as $msg) {
-                                $role = $msg['role'] ?? 'user';
-                                $text = (string) ($msg['content'] ?? '');
-                                if ($role === 'system') {
-                                    if (empty($sysParts) && trim($text) !== '') {
-                                        $sysParts[] = ['text' => $text];
+                            } else {
+                                foreach ($messages as $m) {
+                                    if (($m['role'] ?? '') === 'system' && trim((string) ($m['content'] ?? '')) !== '') {
+                                        $sysParts[] = ['text' => (string) $m['content']];
+                                        break;
                                     }
-                                    continue;
-                                }
-                                $geminiRole = $role === 'user' ? 'user' : 'model';
-                                $lastIdx = count($contents) - 1;
-                                if ($lastIdx >= 0 && ($contents[$lastIdx]['role'] ?? '') === $geminiRole) {
-                                    $contents[$lastIdx]['parts'][] = ['text' => $text];
-                                } else {
-                                    $contents[] = [
-                                        'role' => $geminiRole,
-                                        'parts' => [['text' => $text]],
-                                    ];
                                 }
                             }
 
-                            // Tambahkan giliran model yang memanggil tool (pertahankan thoughtSignature jika ada)
-                            $modelParts = [];
-                            foreach ($pendingToolCalls as $tc) {
-                                if (!empty($tc['_gemini_part']) && is_array($tc['_gemini_part'])) {
-                                    $modelParts[] = $tc['_gemini_part'];
-                                    continue;
-                                }
-                                $fnName = $tc['function']['name'] ?? '';
-                                $fnArgs = is_string($tc['function']['arguments'] ?? '')
-                                    ? (json_decode($tc['function']['arguments'], true) ?? [])
-                                    : ($tc['function']['arguments'] ?? []);
-                                $modelParts[] = ['functionCall' => ['name' => $fnName, 'args' => empty($fnArgs) ? new \stdClass() : $fnArgs]];
-                            }
-                            if (!empty($modelParts)) {
-                                $contents[] = ['role' => 'model', 'parts' => $modelParts];
-                            }
-
-                            // Gemini v1beta mewajibkan functionResponse dikirim pada turn ber-role 'user'
-                            $userToolParts = [];
-                            foreach ($toolResults as $tr) {
-                                $userToolParts[] = [
-                                    'functionResponse' => [
-                                        'name' => $tr['tool'],
-                                        'response' => [
-                                            'name' => $tr['tool'],
-                                            'content' => $tr['result'],
-                                        ],
-                                    ],
-                                ];
-                            }
-                            if (!empty($userToolParts)) {
-                                $contents[] = ['role' => 'user', 'parts' => $userToolParts];
-                            }
+                            [$contents] = $buildGeminiContents($hasGeminiNativeParts);
 
                             $nativeEndpoint = "https://generativelanguage.googleapis.com/v1beta/models/{$currentModel}:generateContent?key=" . urlencode($apiKey);
 
@@ -458,6 +506,12 @@ class MultiAiRouterService
                                 $response = $geminiReq->post($nativeEndpoint, $geminiPayload);
                             }
 
+                            if ($response->status() === 400 && $hasGeminiNativeParts && str_contains(strtolower($response->body()), 'thought_signature')) {
+                                [$flattenedContents] = $buildGeminiContents(false);
+                                $geminiPayload['contents'] = $flattenedContents;
+                                $response = $geminiReq->post($nativeEndpoint, $geminiPayload);
+                            }
+
                             if ($response->successful()) {
                                 $parsed = $this->parseGeminiCandidate($provider, $currentModel, $response->json());
                                 if ($parsed !== null) {
@@ -476,22 +530,32 @@ class MultiAiRouterService
                             }
                         }
 
-                        // Endpoint OpenAI kompatibel (termasuk /responses untuk Codex)
-                        $openaiMessages = $messages;
-                        $openaiMessages[] = [
-                            'role' => 'assistant',
-                            'content' => null,
-                            'tool_calls' => $sanitizedPendingCalls,
-                        ];
-                        foreach ($toolResults as $tr) {
-                            $openaiMessages[] = [
-                                'role' => 'tool',
-                                'tool_call_id' => $tr['call_id'] ?? ('call_' . uniqid()),
-                                'content' => is_string($tr['result']) ? $tr['result'] : json_encode($tr['result']),
-                            ];
-                        }
-
+                        // Endpoint OpenAI kompatibel (termasuk DeepSeek thinking mode & /responses untuk Codex)
                         $normalizedBase = $this->normalizeBaseUrl((string) $provider->base_url);
+                        $isDeepSeekProvider = str_contains(strtolower($normalizedBase), 'deepseek.com');
+
+                        if ($isDeepSeekProvider && !$hasReasoningContent) {
+                            // Failover lintas-provider ke DeepSeek tanpa reasoning_content: konversi ke kelanjutan teks terstruktur
+                            $openaiMessages = $this->appendFlattenedOpenAiContinuation($messages, $sanitizedPendingCalls, $toolResults);
+                        } else {
+                            $openaiMessages = $messages;
+                            $assistantTurn = [
+                                'role' => 'assistant',
+                                'content' => $assistantContent,
+                                'tool_calls' => $sanitizedPendingCalls,
+                            ];
+                            if ($hasReasoningContent) {
+                                $assistantTurn['reasoning_content'] = $reasoningContent;
+                            }
+                            $openaiMessages[] = $assistantTurn;
+                            foreach ($toolResults as $tr) {
+                                $openaiMessages[] = [
+                                    'role' => 'tool',
+                                    'tool_call_id' => $tr['call_id'] ?? ('call_' . uniqid()),
+                                    'content' => is_string($tr['result']) ? $tr['result'] : json_encode($tr['result']),
+                                ];
+                            }
+                        }
 
                         if ($this->isOpenAiResponsesOnlyModel($currentModel, $normalizedBase)) {
                             $respResult = $this->callOpenAiResponsesEndpoint(
@@ -570,7 +634,7 @@ class MultiAiRouterService
                                     'provider_id' => $provider->id,
                                     'provider_used' => $provider->name,
                                     'model_used' => $currentModel,
-                                    'message' => $choice['message'],
+                                    'message' => $this->attachToolCallMetadata($choice['message']),
                                     'finish_reason' => $choice['finish_reason'] ?? 'stop',
                                     'usage' => $data['usage'] ?? ['total_tokens' => $totalTokens],
                                 ];
@@ -712,6 +776,10 @@ class MultiAiRouterService
                     '_gemini_part' => $part,
                 ];
             }
+        }
+
+        if (!empty($extractedToolCalls)) {
+            $extractedToolCalls[0]['_gemini_model_parts'] = $parts;
         }
 
         if ($text === '' && empty($extractedToolCalls)) {
@@ -989,7 +1057,11 @@ class MultiAiRouterService
                 $changed = true;
             }
         }
-        if ((str_contains($lower, 'tool') || str_contains($lower, 'function')) && isset($retryPayload['tools'])) {
+        if (str_contains($lower, 'reasoning_content') && isset($retryPayload['messages']) && is_array($retryPayload['messages'])) {
+            $retryPayload['messages'] = $this->flattenUnsignedToolMessagesInPayload($retryPayload['messages']);
+            $changed = true;
+        }
+        if (!str_contains($lower, 'reasoning_content') && (str_contains($lower, 'tool') || str_contains($lower, 'function')) && isset($retryPayload['tools'])) {
             unset($retryPayload['tools'], $retryPayload['tool_choice']);
             $changed = true;
         }
@@ -1459,5 +1531,124 @@ class MultiAiRouterService
                 'parameters' => $t['input_schema'],
             ],
         ], $tools);
+    }
+
+    /**
+     * Menyematkan metadata reasoning/content ke elemen pertama `tool_calls` agar putaran berikutnya
+     * dapat meneruskan `reasoning_content` ke DeepSeek thinking mode maupun membedakan panggilan lintas-provider.
+     */
+    private function attachToolCallMetadata(array $message): array
+    {
+        if (empty($message['tool_calls']) || !is_array($message['tool_calls'])) {
+            return $message;
+        }
+
+        $firstKey = array_key_first($message['tool_calls']);
+        if ($firstKey === null) {
+            return $message;
+        }
+
+        if (array_key_exists('reasoning_content', $message) && $message['reasoning_content'] !== null) {
+            $message['tool_calls'][$firstKey]['_reasoning_content'] = (string) $message['reasoning_content'];
+        }
+        if (array_key_exists('content', $message) && $message['content'] !== null) {
+            $message['tool_calls'][$firstKey]['_assistant_content'] = (string) $message['content'];
+        }
+
+        return $message;
+    }
+
+    private function formatFlattenedToolResultsMessage(array $toolCalls, array $toolResults): string
+    {
+        $lines = [
+            'Ringkasan eksekusi tool pada putaran sebelumnya (dialihkan dari model sebelumnya agar konteks berlanjut dengan aman):',
+        ];
+
+        $callsById = [];
+        foreach ($toolCalls as $tc) {
+            $id = (string) ($tc['id'] ?? '');
+            if ($id !== '') {
+                $callsById[$id] = $tc;
+            }
+        }
+
+        foreach ($toolResults as $idx => $tr) {
+            $toolName = (string) ($tr['tool'] ?? 'tool');
+            $callId = (string) ($tr['call_id'] ?? '');
+            $call = ($callId !== '' && isset($callsById[$callId])) ? $callsById[$callId] : ($toolCalls[$idx] ?? null);
+            $targetPath = '';
+            if (is_array($call)) {
+                $rawArgs = $call['function']['arguments'] ?? '';
+                $decoded = is_array($rawArgs) ? $rawArgs : json_decode((string) $rawArgs, true);
+                if (is_array($decoded)) {
+                    $targetPath = (string) ($decoded['relative_path'] ?? $decoded['path'] ?? $decoded['file'] ?? '');
+                }
+            }
+            $label = $targetPath !== '' ? "{$toolName}({$targetPath})" : $toolName;
+            $rawRes = is_string($tr['result'] ?? null)
+                ? (string) $tr['result']
+                : (string) json_encode($tr['result'] ?? [], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            $truncatedRes = mb_substr($rawRes, 0, 1500, 'UTF-8');
+            $lines[] = "- {$label} => {$truncatedRes}";
+        }
+
+        $lines[] = 'Lanjutkan langsung memanggil `write_file` / `patch_file` bila masih ada berkas atau perbaikan yang dibutuhkan, atau berikan ringkasan akhir jika semua sudah lengkap.';
+
+        return implode("\n", $lines);
+    }
+
+    private function appendFlattenedOpenAiContinuation(array $messages, array $toolCalls, array $toolResults): array
+    {
+        $summaryText = $this->formatFlattenedToolResultsMessage($toolCalls, $toolResults);
+        $lastIdx = count($messages) - 1;
+        if ($lastIdx >= 0 && ($messages[$lastIdx]['role'] ?? '') === 'user' && is_string($messages[$lastIdx]['content'] ?? null)) {
+            $messages[$lastIdx]['content'] .= "\n\n" . $summaryText;
+            return $messages;
+        }
+
+        $messages[] = [
+            'role' => 'user',
+            'content' => $summaryText,
+        ];
+
+        return $messages;
+    }
+
+    private function flattenUnsignedToolMessagesInPayload(array $messages): array
+    {
+        $flattened = [];
+        $count = count($messages);
+
+        for ($i = 0; $i < $count; $i++) {
+            $msg = $messages[$i];
+            if (($msg['role'] ?? '') === 'assistant' && !empty($msg['tool_calls']) && !array_key_exists('reasoning_content', $msg)) {
+                $pendingCalls = is_array($msg['tool_calls']) ? $msg['tool_calls'] : [];
+                $toolResults = [];
+                while (($i + 1) < $count && ($messages[$i + 1]['role'] ?? '') === 'tool') {
+                    $i++;
+                    $toolMsg = $messages[$i];
+                    $callId = (string) ($toolMsg['tool_call_id'] ?? '');
+                    $toolName = 'tool';
+                    foreach ($pendingCalls as $pc) {
+                        if (($pc['id'] ?? '') === $callId) {
+                            $toolName = (string) ($pc['function']['name'] ?? 'tool');
+                            break;
+                        }
+                    }
+                    $toolResults[] = [
+                        'call_id' => $callId,
+                        'tool' => $toolName,
+                        'result' => (string) ($toolMsg['content'] ?? ''),
+                    ];
+                }
+
+                $flattened = $this->appendFlattenedOpenAiContinuation($flattened, $pendingCalls, $toolResults);
+                continue;
+            }
+
+            $flattened[] = $msg;
+        }
+
+        return $flattened;
     }
 }

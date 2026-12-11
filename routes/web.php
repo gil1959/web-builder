@@ -375,6 +375,13 @@ $serveWorkspaceResponse = function (\App\Models\Project $project, ?string $any, 
             $html
         );
 
+        // Cegah Cloudflare Rocket Loader menunda/memblokir script CDN (Tailwind, Alpine.js, dll.) di Preview Studio
+        $html = preg_replace(
+            '/<script(?=\s|>)(?![^>]*\bdata-cfasync\s*=)/i',
+            '<script data-cfasync="false"',
+            $html
+        );
+
         return $html;
     };
 
