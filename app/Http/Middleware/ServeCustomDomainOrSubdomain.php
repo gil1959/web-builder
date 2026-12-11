@@ -131,7 +131,7 @@ class ServeCustomDomainOrSubdomain
             $html = preg_replace($subPattern, '/', $html) ?? $html;
             $html = str_replace('href="/public/', 'href="/', $html);
             $html = str_replace('src="/public/', 'src="/', $html);
-            return $html;
+            return WorkspacePhpRunner::applyCloudflareBypassToScripts($html);
         };
 
         if (str_ends_with(strtolower($fileToServe), '.php')) {
@@ -146,8 +146,6 @@ class ServeCustomDomainOrSubdomain
                 ->header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
         }
 
-        return response()->file($fileToServe, [
-            'Cache-Control' => 'no-store, no-cache, must-revalidate, max-age=0',
-        ]);
+        return WorkspacePhpRunner::serveStaticAsset($fileToServe, true);
     }
 }

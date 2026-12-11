@@ -750,6 +750,15 @@ class ProjectGeneratorService
             $issues[] = "Navbar atau halaman menautkan berkas lokal yang belum dibuat: {$missingList}. WAJIB buat berkas-berkas tersebut menggunakan `write_file` agar seluruh link menu berjalan tanpa 404!";
         }
 
+        // Pastikan bila HTML memakai class utilitas Tailwind CSS, CDN Tailwind benar-benar dimuat di <head>
+        $combinedHtmlForStyle = $body . "\n" . (string) ($inspection['rendered_html'] ?? '');
+        $usesTailwindClasses = preg_match_all('/\b(?:sm:|md:|lg:|xl:|grid-cols-\d|space-[xy]-\d|bg-(?:slate|gray|zinc|neutral|stone|sky|blue|emerald|rose|amber)-\d{2,3}|text-(?:xs|sm|base|lg|xl|2xl|3xl))\b/', $combinedHtmlForStyle) >= 3;
+        $hasTailwindLoader = stripos($combinedHtmlForStyle, 'cdn.tailwindcss.com') !== false
+            || stripos($combinedHtmlForStyle, '@tailwindcss/') !== false;
+        if ($usesTailwindClasses && !$hasTailwindLoader) {
+            $issues[] = "Halaman {$activeRel} memakai class utilitas Tailwind CSS tetapi belum memuat `<script src=\"https://cdn.tailwindcss.com\"></script>` di `<head>`. Segera tambahkan script Tailwind CDN tersebut di `<head>` (sebelum `design-theme.css`) agar tampilan CSS tidak hancur!";
+        }
+
         // Validasi kepatuhan template desain pilihan admin atau custom DESIGN.md (pada putaran awal s/d 5)
         if (!empty($designSignature) && $round <= 5) {
             $combinedHtml = $body . "\n" . (string) ($inspection['rendered_html'] ?? '');
@@ -898,6 +907,7 @@ ATURAN ARSITEKTUR & IMPLEMENTASI WAJIB:
 3. KEPATUHAN DESIGN.MD & TEMPLATE DESAIN KETAT (PRIORITAS TERTINGGI):
    - Anda WAJIB membaca dan mematuhi SELURUH isi dokumen `DESIGN.md` di bawah ini (filosofi visual, palet warna hex, variabel CSS `var(--...)`, konfigurasi Tailwind v4 / design tokens, tipografi, skala heading, radius, border, elevasi/shadow, tata letak komponen, serta mode terang/gelap).
    - Jika `public/design-theme.css` telah disiapkan di workspace, WAJIB tautkan `<link rel="stylesheet" href="design-theme.css">` di dalam `<head>` pada seluruh halaman HTML/PHP dan JANGAN menimpa/menghapus `public/design-theme.css`.
+   - Jika memakai class utilitas Tailwind CSS (`flex`, `grid`, `px-4`, `md:grid-cols-3`, dll.), WAJIB muat `<script src="https://cdn.tailwindcss.com"></script>` di `<head>` sebelum `design-theme.css`.
    - DILARANG keras menghasilkan UI biru/slate generik standar yang menyimpang dari `DESIGN.md` pilihan pengguna.
 4. KEAMANAN RUNTIME PHP 8.3 & SQLITE WAJIB:
    - DILARANG melakukan `require`/`require_once` ke berkas lokal yang belum Anda tulis dengan `write_file` (hanya `../includes/db.php` yang selalu tersedia).

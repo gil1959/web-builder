@@ -1042,4 +1042,66 @@ HTML;
             ->header('Content-Type', 'text/html; charset=UTF-8')
             ->header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
     }
+
+    /**
+     * Menyajikan berkas aset statis workspace dengan MIME Content-Type eksplisit per ekstensi
+     * agar Apache/cPanel default_mimetype maupun fileinfo tidak menandai .css sebagai text/html atau text/plain.
+     */
+    public static function serveStaticAsset(string $fileToServe, bool $withNoCache = true): \Symfony\Component\HttpFoundation\Response
+    {
+        $ext = strtolower(pathinfo($fileToServe, PATHINFO_EXTENSION));
+        $explicitMimes = [
+            'css'   => 'text/css; charset=UTF-8',
+            'js'    => 'application/javascript; charset=UTF-8',
+            'mjs'   => 'application/javascript; charset=UTF-8',
+            'json'  => 'application/json; charset=UTF-8',
+            'svg'   => 'image/svg+xml',
+            'xml'   => 'application/xml; charset=UTF-8',
+            'txt'   => 'text/plain; charset=UTF-8',
+            'map'   => 'application/json; charset=UTF-8',
+            'png'   => 'image/png',
+            'jpg'   => 'image/jpeg',
+            'jpeg'  => 'image/jpeg',
+            'gif'   => 'image/gif',
+            'webp'  => 'image/webp',
+            'ico'   => 'image/x-icon',
+            'woff'  => 'font/woff',
+            'woff2' => 'font/woff2',
+            'ttf'   => 'font/ttf',
+            'otf'   => 'font/otf',
+            'eot'   => 'application/vnd.ms-fontobject',
+            'mp4'   => 'video/mp4',
+            'webm'  => 'video/webm',
+        ];
+
+        $headers = [];
+        if ($withNoCache) {
+            $headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0';
+            $headers['Pragma'] = 'no-cache';
+            $headers['Expires'] = '0';
+        }
+
+        if (isset($explicitMimes[$ext])) {
+            $headers['Content-Type'] = $explicitMimes[$ext];
+        }
+
+        if (in_array($ext, ['css', 'js', 'mjs', 'json', 'svg', 'xml', 'txt', 'map'], true)) {
+            return response((string) File::get($fileToServe), 200, $headers);
+        }
+
+        return response()->file($fileToServe, $headers);
+    }
+
+    /**
+     * Menambahkan data-cfasync="false" pada seluruh tag <script> HTML agar Cloudflare Rocket Loader
+     * tidak mengubah script CDN Tailwind / Alpine.js menjadi type="...-text/javascript".
+     */
+    public static function applyCloudflareBypassToScripts(string $html): string
+    {
+        return preg_replace(
+            '/<script(?=\s|>)(?![^>]*\bdata-cfasync\s*=)/i',
+            '<script data-cfasync="false"',
+            $html
+        ) ?? $html;
+    }
 }

@@ -358,6 +358,12 @@ $serveWorkspaceResponse = function (\App\Models\Project $project, ?string $any, 
         );
 
         $html = preg_replace(
+            '/(src|href|poster)=([\"\'])\/(?!\/|(?:workspaces|live)\/)([^\"\']+\.(?:css|js|mjs|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|map)(?:\?[^\"\']*)?)/i',
+            '$1=$2' . $cleanPrefix . '/$3',
+            $html
+        );
+
+        $html = preg_replace(
             '/href=([\"\'])\/(design-theme\.css)/i',
             'href=$1' . $cleanPrefix . '/$2',
             $html
@@ -376,11 +382,7 @@ $serveWorkspaceResponse = function (\App\Models\Project $project, ?string $any, 
         );
 
         // Cegah Cloudflare Rocket Loader menunda/memblokir script CDN (Tailwind, Alpine.js, dll.) di Preview Studio
-        $html = preg_replace(
-            '/<script(?=\s|>)(?![^>]*\bdata-cfasync\s*=)/i',
-            '<script data-cfasync="false"',
-            $html
-        );
+        $html = \App\Services\Hosting\WorkspacePhpRunner::applyCloudflareBypassToScripts($html);
 
         return $html;
     };
@@ -401,11 +403,7 @@ $serveWorkspaceResponse = function (\App\Models\Project $project, ?string $any, 
             ->header('Expires', '0');
     }
 
-    return response()->file($fileToServe, [
-        'Cache-Control' => 'no-store, no-cache, must-revalidate, max-age=0',
-        'Pragma' => 'no-cache',
-        'Expires' => '0',
-    ]);
+    return \App\Services\Hosting\WorkspacePhpRunner::serveStaticAsset($fileToServe, true);
 };
 
 // 5. Sandbox Workspace Local Preview Route
@@ -422,12 +420,12 @@ Route::get('/uploads/{file}', function ($file, \Illuminate\Http\Request $request
         $sub = $matches[1];
         $candidate = storage_path("workspaces/{$sub}/public/uploads/{$cleanFile}");
         if (\Illuminate\Support\Facades\File::exists($candidate)) {
-            return response()->file($candidate);
+            return \App\Services\Hosting\WorkspacePhpRunner::serveStaticAsset($candidate, false);
         }
     }
     $allMatches = glob(storage_path("workspaces/*/public/uploads/{$cleanFile}"));
     if (!empty($allMatches) && \Illuminate\Support\Facades\File::exists($allMatches[0])) {
-        return response()->file($allMatches[0]);
+        return \App\Services\Hosting\WorkspacePhpRunner::serveStaticAsset($allMatches[0], false);
     }
     abort(404, 'Berkas upload tidak ditemukan.');
 })->where('file', '.*');
@@ -439,12 +437,12 @@ Route::get('/images/{file}', function ($file, \Illuminate\Http\Request $request)
         $sub = $matches[1];
         $candidate = storage_path("workspaces/{$sub}/public/images/{$cleanFile}");
         if (\Illuminate\Support\Facades\File::exists($candidate)) {
-            return response()->file($candidate);
+            return \App\Services\Hosting\WorkspacePhpRunner::serveStaticAsset($candidate, false);
         }
     }
     $allMatches = glob(storage_path("workspaces/*/public/images/{$cleanFile}"));
     if (!empty($allMatches) && \Illuminate\Support\Facades\File::exists($allMatches[0])) {
-        return response()->file($allMatches[0]);
+        return \App\Services\Hosting\WorkspacePhpRunner::serveStaticAsset($allMatches[0], false);
     }
     abort(404, 'Berkas gambar tidak ditemukan.');
 })->where('file', '.*');
@@ -474,9 +472,7 @@ Route::get('/storage/{path}', function ($path) {
     ];
     foreach ($paths as $p) {
         if (\Illuminate\Support\Facades\File::exists($p) && !\Illuminate\Support\Facades\File::isDirectory($p)) {
-            return response()->file($p, [
-                'Cache-Control' => 'no-store, no-cache, must-revalidate, max-age=0',
-            ]);
+            return \App\Services\Hosting\WorkspacePhpRunner::serveStaticAsset($p, true);
         }
     }
     abort(404, 'Berkas tidak ditemukan.');
